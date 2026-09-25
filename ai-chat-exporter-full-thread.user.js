@@ -1287,14 +1287,75 @@
       return "";
     },
 
-    buildGrokChatFromResponses(rawTitle, responses) {
-      const ordered = (responses || []).slice();
-      if (ordered.length && ordered.every((resp) => resp && resp.createTime)) {
-        ordered.sort(
-          (a, b) =>
-            new Date(a.createTime).getTime() - new Date(b.createTime).getTime()
-        );
+    orderGrokResponses(responses) {
+      const byId = new Map();
+      for (const resp of responses || []) {
+        if (!resp || !resp.responseId || byId.has(resp.responseId)) continue;
+        byId.set(resp.responseId, resp);
       }
+      if (!byId.size) return [];
+
+      const byTime = (a, b) =>
+        new Date(a.createTime || 0).getTime() - new Date(b.createTime || 0).getTime();
+      const timeOrdered = [...byId.values()].sort(byTime);
+      const children = new Map();
+      for (const resp of byId.values()) {
+        const parentId = resp.parentResponseId;
+        if (!parentId || !byId.has(parentId)) continue;
+        if (!children.has(parentId)) children.set(parentId, []);
+        children.get(parentId).push(resp);
+      }
+
+      const latestTime = (resp, seen = new Set()) => {
+        if (!resp || seen.has(resp.responseId)) return 0;
+        seen.add(resp.responseId);
+        let best = new Date(resp.createTime || 0).getTime();
+        for (const child of children.get(resp.responseId) || []) {
+          best = Math.max(best, latestTime(child, seen));
+        }
+        return best;
+      };
+
+      const pickChild = (kids) => {
+        const finished = kids.filter((child) => !child.partial);
+        const pool = finished.length ? finished : kids;
+        return pool
+          .slice()
+          .sort(
+            (a, b) =>
+              latestTime(b) - latestTime(a) || byTime(a, b)
+          )[0];
+      };
+
+      const roots = [...byId.values()]
+        .filter((resp) => !resp.parentResponseId || !byId.has(resp.parentResponseId))
+        .sort(byTime);
+      if (!roots.length) return timeOrdered;
+
+      let root = roots[0];
+      if (roots.length > 1) {
+        root = roots
+          .slice()
+          .sort((a, b) => latestTime(b) - latestTime(a) || byTime(a, b))[0];
+      }
+
+      const chain = [];
+      const guard = new Set();
+      let node = root;
+      while (node && node.responseId && !guard.has(node.responseId)) {
+        guard.add(node.responseId);
+        chain.push(node);
+        const kids = children.get(node.responseId) || [];
+        node = kids.length ? pickChild(kids) : null;
+      }
+
+      // Parent links didn't form a thread. Time order is the safe fallback.
+      if (chain.length < 2 && byId.size > 2) return timeOrdered;
+      return chain;
+    },
+
+    buildGrokChatFromResponses(rawTitle, responses) {
+      const ordered = this.orderGrokResponses(responses);
 
       const messages = [];
       let chatIndex = 1;
@@ -1307,14 +1368,18 @@
         const author = this.grokAuthor(resp.sender);
         if (!author) continue;
         const content = this.grokCleanMessage(resp);
-        if (!content) continue;
+        if (!content) {
+          // Keep an empty user turn so the following reply stays with its question.
+          if (author !== "user") continue;
+        }
+        const body = content || "[empty message]";
         messages.push({
           id: `${author}-${chatIndex}-${responseId || messages.length}`,
           responseId,
           author,
           contentHtml: null,
-          contentMarkdown: content,
-          contentText: content,
+          contentMarkdown: body,
+          contentText: body,
           timestamp: resp.createTime ? new Date(resp.createTime) : new Date(),
           originalIndex: chatIndex,
         });
@@ -1443,7 +1508,12 @@
       const collected = new Map();
       const capture = () => {
         document.querySelectorAll(GROK_MESSAGE_SELECTOR).forEach((item) => {
-          if (item.id && !collected.has(item.id)) {
+          if (!item.id) return;
+          const previous = collected.get(item.id);
+          const nextText = (item.innerText || "").trim();
+          const prevText = previous ? (previous.innerText || "").trim() : "";
+          // Replace a shorter snapshot so a half-painted bubble can't stick.
+          if (!previous || nextText.length > prevText.length) {
             collected.set(item.id, item.cloneNode(true));
           }
         });
