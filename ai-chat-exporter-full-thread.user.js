@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.2.0
-// @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Grok exports load the full thread, not just the messages currently on screen.
+// @version      3.3.2
+// @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Grok loads the full thread, then keeps a reply when you scroll its bubble into view.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
 // @license      MIT License
@@ -26,7 +26,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.2.0";
+  const EXPORTER_VERSION = "3.3.2";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1219,7 +1219,6 @@
       text = text
         .replace(/<grok:render\b[^>]*>[\s\S]*?<\/grok:render>/gi, "")
         .replace(/<\/?grok:[^>]+>/gi, "")
-        .replace(/[ \t]+\n/g, "\n")
         .replace(/\n{3,}/g, "\n\n")
         .trim();
 
@@ -1382,7 +1381,10 @@
         if (responseId) seen.add(responseId);
         const author = this.grokAuthor(resp.sender);
         if (!author) continue;
-        const content = this.grokCleanMessage(resp);
+        const rawMessage = this.grokResponseText(resp);
+        const content = this.grokCleanMessage(
+          Object.assign({}, resp, { message: rawMessage })
+        );
         if (!content) {
           // Keep an empty user turn so the following reply stays with its question.
           if (author !== "user") continue;
@@ -1396,6 +1398,9 @@
           contentMarkdown: body,
           contentText: body,
           partial: !!resp.partial,
+          parentResponseId: resp.parentResponseId || "",
+          _apiMessage: rawMessage,
+          _resp: resp,
           timestamp: resp.createTime ? new Date(resp.createTime) : new Date(),
           originalIndex: chatIndex,
         });
@@ -1408,10 +1413,10 @@
         .replace(/\s-\sGrok$/i, "")
         .trim();
       const parsed = Utils.parseChatTitleAndTags(chatTitle || DEFAULT_CHAT_TITLE);
-      return {
+      const chat = {
         _raw_title: chatTitle,
         _source: "api",
-        _incomplete: !!(messages[messages.length - 1] && messages[messages.length - 1].partial),
+        _incomplete: messages.some((msg) => msg.partial),
         title: parsed.title,
         tags: parsed.tags,
         author: GROK,
@@ -1421,6 +1426,316 @@
         exporterVersion: EXPORTER_VERSION,
         threadUrl: Utils.getCleanUrl(),
       };
+      this.sealGrokPairs(chat);
+      return chat;
+    },
+
+    /**
+     * An assistant turn stays only when the user message that triggered it is
+     * in the same thread. A user turn stays when its reply is in the thread,
+     * or when no reply exists yet. Nothing is deleted here: a broken chain is
+     * flagged so the export does not pretend the file is complete.
+     */
+    sealGrokPairs(chat) {
+      if (!chat || !chat.messages) return chat;
+      const byId = new Map();
+      for (const msg of chat.messages) {
+        if (msg.responseId) byId.set(msg.responseId, msg);
+      }
+      const reachesUser = (msg, guard = new Set()) => {
+        let cur = msg;
+        while (cur && !guard.has(cur.responseId)) {
+          if (cur.author === "user") return true;
+          guard.add(cur.responseId);
+          cur = byId.get(cur.parentResponseId);
+        }
+        return false;
+      };
+      let pairBreak = false;
+      for (const msg of chat.messages) {
+        if (msg.author !== "ai") continue;
+        if (!reachesUser(msg)) pairBreak = true;
+      }
+      for (let i = 1; i < chat.messages.length; i++) {
+        const msg = chat.messages[i];
+        const prev = chat.messages[i - 1];
+        if (!msg.responseId || !prev.responseId) continue;
+        if (msg.parentResponseId && msg.parentResponseId !== prev.responseId) {
+          // A second root is a separate thread placed after the first, not a hole.
+          const parentInThread = byId.has(msg.parentResponseId);
+          if (parentInThread && msg.parentResponseId !== prev.responseId) {
+            // Parent is earlier in the thread. The messages between them were
+            // skipped, which is a hole in the middle.
+            const parentIndex = chat.messages.findIndex(
+              (item) => item.responseId === msg.parentResponseId
+            );
+            if (parentIndex !== -1 && parentIndex < i - 1) pairBreak = true;
+          }
+        }
+      }
+      if (pairBreak) {
+        chat._pairBreak = true;
+        chat._incomplete = true;
+      }
+      return chat;
+    },
+
+    grokFoldMap(text) {
+      const s = String(text || "");
+      const out = [];
+      const idxs = [];
+      let i = 0;
+      const pushSpace = () => {
+        if (out.length && out[out.length - 1] !== " ") {
+          out.push(" ");
+          idxs.push(Math.min(i, s.length));
+        }
+      };
+      while (i < s.length) {
+        if (s.startsWith("```", i)) {
+          const nl = s.indexOf("\n", i);
+          i = nl === -1 ? Math.min(i + 3, s.length) : nl + 1;
+          pushSpace();
+          continue;
+        }
+        const link = /^\[([^\]]+)\]\([^)]*\)/.exec(s.slice(i));
+        if (link) {
+          const label = link[1];
+          for (let k = 0; k < label.length; k++) {
+            out.push(label.charAt(k).toLowerCase());
+            idxs.push(i + 1 + k);
+          }
+          i += link[0].length;
+          continue;
+        }
+        const ch = s.charAt(i);
+        if ("`*_#>|".indexOf(ch) !== -1) {
+          i += 1;
+          continue;
+        }
+        if (/\s/.test(ch)) {
+          pushSpace();
+          i += 1;
+          continue;
+        }
+        out.push(ch.toLowerCase());
+        idxs.push(i);
+        i += 1;
+      }
+      while (out[0] === " ") {
+        out.shift();
+        idxs.shift();
+      }
+      while (out.length && out[out.length - 1] === " ") {
+        out.pop();
+        idxs.pop();
+      }
+      return { folded: out.join(""), idxs: idxs };
+    },
+
+    /**
+     * The rendered bubble is the answer the page shows. It matches the saved
+     * message when that bubble is the tail of the saved text and the hidden
+     * prefix is a single line (the jammed status narration). A partial paint
+     * does not reach the end, and a real paragraph has a newline, so neither
+     * is cut. Returns the index to slice at, or null when the bubble must
+     * not replace the saved text.
+     */
+    grokBubbleCut(apiText, domText) {
+      const soften = (value) =>
+        String(value || "").replace(/^[ \t]*([-*_])\1{2,}[ \t]*$/gm, (line) =>
+          " ".repeat(line.length)
+        );
+      const raw = soften(apiText);
+      const seen = soften(
+        String(domText || "").replace(
+          /\b(Copy|Copied|Wrap|Collapse|Run|Show more|Show less)\b/g,
+          " "
+        )
+      );
+      const api = this.grokFoldMap(raw);
+      const dom = this.grokFoldMap(seen);
+      const A = api.folded;
+      const D = dom.folded;
+      if (!D || D.length < 8 || !A) return null;
+
+      const headLenFor = (from) => Math.min(48, D.length - from);
+      let headAt = -1;
+      let dStart = 0;
+      const chromeLimit = Math.min(100, Math.max(0, D.length - 8));
+      for (let s = 0; s <= chromeLimit; ) {
+        const len = headLenFor(s);
+        if (len < 8) break;
+        const at = A.indexOf(D.slice(s, s + len));
+        if (at >= 0) {
+          headAt = at;
+          dStart = s;
+          break;
+        }
+        const next = D.indexOf(" ", s + 1);
+        if (next < 0) break;
+        s = next + 1;
+      }
+      if (headAt < 0) return null;
+
+      // The bubble starts where the saved answer starts. Keep that
+      // markdown. A shorter render must not replace it, and a status
+      // line jammed on the front does not start at 0.
+      if (headAt === 0) return 0;
+
+      const tailLen = Math.min(48, D.length - dStart);
+      const tail = D.slice(-tailLen);
+      const tailAt = A.lastIndexOf(tail);
+      if (tailAt < 0 || tailAt < headAt) return null;
+      const end = tailAt + tailLen;
+      if (end < A.length - 16) return null;
+      const span = end - headAt;
+      const dspan = D.length - dStart;
+      if (span > dspan * 1.45 + 120) return null;
+      if (dspan > span * 1.45 + 120) return null;
+      const cut = api.idxs[headAt];
+      if (typeof cut !== "number" || cut < 0 || cut > raw.length) return null;
+      const prefix = raw.slice(0, cut);
+      if (/[\r\n]/.test(prefix)) return null;
+      if (cut > 0 && /[A-Za-z0-9]/.test(raw.charAt(cut - 1))) return null;
+      return cut;
+    },
+
+    _grokKeptBubbles: new Map(),
+
+    captureVisibleGrokBubbles() {
+      const collected = new Map();
+      document.querySelectorAll(GROK_MESSAGE_SELECTOR).forEach((item) => {
+        const id = (item.id || "").replace(/^response-/, "");
+        if (!id) return;
+        const md = item.querySelector(GROK_CONTENT_SELECTOR);
+        const text = md ? (md.innerText || "").trim() : "";
+        if (!text) return;
+        const prev = collected.get(id);
+        if (!prev || text.length > prev.length) collected.set(id, text);
+      });
+      return collected;
+    },
+
+    reapplyGrokKeeps(chat) {
+      if (!chat || !chat.messages || !this._grokKeptBubbles) return;
+      for (const msg of chat.messages) {
+        const kept = msg.responseId && this._grokKeptBubbles.get(msg.responseId);
+        if (!kept || kept.raw !== msg._apiMessage) continue;
+        if (kept.cleaned) {
+          msg.contentMarkdown = kept.cleaned;
+          msg.contentText = kept.cleaned;
+          msg._textSource = "bubble";
+        }
+        if (kept.seen) msg._bubbleSeen = true;
+      }
+    },
+
+    /**
+     * Read only the bubbles already on screen. Never changes scroll position.
+     * A match is kept. A partial paint is ignored until you scroll it in whole.
+     */
+    keepVisibleGrokMatches(chat) {
+      if (!chat || chat._source !== "api" || !chat.messages) {
+        this.updateGrokMatchStatus(chat);
+        return chat;
+      }
+      const bubbles = this.captureVisibleGrokBubbles();
+      for (const msg of chat.messages) {
+        if (!msg || msg.author !== "ai" || msg.partial || !msg.responseId) continue;
+        const domText = bubbles.get(msg.responseId);
+        const raw = typeof msg._apiMessage === "string" ? msg._apiMessage : "";
+        if (!domText || !raw) continue;
+        const cut = this.grokBubbleCut(raw, domText);
+        if (typeof cut !== "number") continue;
+        if (cut === 0) {
+          msg._bubbleSeen = true;
+          this._grokKeptBubbles.set(msg.responseId, { raw: raw, seen: true });
+          continue;
+        }
+        const sliced = raw.slice(cut).replace(/^\s+/, "");
+        if (!sliced) continue;
+        const cleaned = this.grokCleanMessage(
+          Object.assign({}, msg._resp || {}, { message: sliced })
+        );
+        if (!cleaned) continue;
+        if (this.grokBubbleCut(sliced, domText) !== 0) continue;
+        msg.contentMarkdown = cleaned;
+        msg.contentText = cleaned;
+        msg._textSource = "bubble";
+        msg._bubbleSeen = true;
+        this._grokKeptBubbles.set(msg.responseId, {
+          raw: raw,
+          cleaned: cleaned,
+          seen: true,
+        });
+      }
+      this.updateGrokMatchStatus(chat);
+      return chat;
+    },
+
+    grokMatchProgress(chat) {
+      const ai = (chat && chat.messages ? chat.messages : []).filter(
+        (msg) => msg.author === "ai" && !msg.partial
+      );
+      const matched = ai.filter(
+        (msg) => msg._bubbleSeen || msg._textSource === "bubble"
+      ).length;
+      return { matched: matched, total: ai.length };
+    },
+
+    updateGrokMatchStatus(chat) {
+      const badge = document.getElementById("ai-exporter-match-status");
+      if (!badge) return;
+      const progress = this.grokMatchProgress(chat);
+      if (!progress.total) {
+        badge.textContent = "scroll to match";
+        return;
+      }
+      if (progress.matched >= progress.total) {
+        badge.textContent = "matched";
+        badge.title = "Every reply matched. The page was not moved.";
+        badge.style.color = "#1e7e34";
+        badge.style.backgroundColor = "#e8f5e9";
+        badge.style.borderColor = "#c3e6cb";
+        return;
+      }
+      badge.textContent = "scroll to match " + progress.matched + "/" + progress.total;
+      badge.title =
+        "Scroll the chat yourself. A reply is kept when its bubble matches. This page will not jump.";
+      badge.style.color = "#8a5a00";
+      badge.style.backgroundColor = "#fff6e0";
+      badge.style.borderColor = "#f0d9a0";
+    },
+
+    watchGrokMatches() {
+      if (this._grokMatchWatch || CURRENT_PLATFORM !== GROK) return;
+      this._grokMatchWatch = true;
+      const kick = () => {
+        const chat = this._grokFullChat;
+        if (!chat || this._grokFullChatKey !== this.grokLocationKey()) return;
+        this.keepVisibleGrokMatches(chat);
+      };
+      // Capture in the scroll event itself. A debounced read misses bubbles
+      // the virtualizer unmounts as soon as you scroll past them.
+      window.addEventListener("scroll", kick, { passive: true, capture: true });
+      window.addEventListener(
+        "scroll",
+        () => requestAnimationFrame(kick),
+        { passive: true, capture: true }
+      );
+      const attach = () => {
+        const root = this.findGrokScroller();
+        if (!root || root === this._grokObserved) return;
+        if (this._grokMatchObserver) this._grokMatchObserver.disconnect();
+        const obs = new MutationObserver(kick);
+        obs.observe(root, { childList: true, subtree: true });
+        this._grokMatchObserver = obs;
+        this._grokObserved = root;
+      };
+      attach();
+      window.addEventListener("scroll", attach, { passive: true, capture: true });
+      this._grokMatchKick = kick;
     },
 
     async fetchGrokShare(shareId) {
@@ -1429,6 +1744,7 @@
       const seen = new Set();
       let title = "";
       let pageToken = "";
+      const seenTokens = new Set();
       let truncated = false;
       for (let page = 0; page < 40; page++) {
         const url =
@@ -1452,11 +1768,12 @@
           responses.push(resp);
         }
         const next = data.nextPageToken || data.next_page_token || "";
-        if (!next || next === pageToken) break;
+        if (!next || next === pageToken || seenTokens.has(next)) break;
         if (page === 39) {
           truncated = true;
           break;
         }
+        seenTokens.add(pageToken);
         pageToken = next;
       }
       const built = this.buildGrokChatFromResponses(title, responses);
@@ -1566,61 +1883,6 @@
       scroller.scrollTop = previousTop;
     },
 
-    async harvestGrokChatFromDom() {
-      const scroller = this.findGrokScroller();
-      const collected = new Map();
-      const capture = () => {
-        document.querySelectorAll(GROK_MESSAGE_SELECTOR).forEach((item) => {
-          if (!item.id) return;
-          const previous = collected.get(item.id);
-          const nextText = (item.innerText || "").trim();
-          const prevText = previous ? (previous.innerText || "").trim() : "";
-          // Replace a shorter snapshot so a half-painted bubble can't stick.
-          if (!previous || nextText.length > prevText.length) {
-            collected.set(item.id, item.cloneNode(true));
-          }
-        });
-      };
-
-      const previousTop = scroller ? scroller.scrollTop : window.scrollY;
-      const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-      if (!scroller) {
-        capture();
-      } else {
-        const step = Math.max(320, Math.floor(scroller.clientHeight * 0.55));
-        let y = 0;
-        let stable = 0;
-        let lastCount = -1;
-        for (let i = 0; i < 300; i++) {
-          scroller.scrollTop = y;
-          await wait(140);
-          capture();
-          const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-          if (collected.size === lastCount) stable += 1;
-          else {
-            stable = 0;
-            lastCount = collected.size;
-          }
-          if (y >= max - 2 && stable >= 2) break;
-          const next = Math.min(max, y + step);
-          if (next === y) {
-            if (stable >= 2) break;
-            y = max;
-          } else {
-            y = next;
-          }
-        }
-        scroller.scrollTop = previousTop;
-      }
-
-      if (!collected.size) return null;
-      const holder = document.createElement("div");
-      collected.forEach((node) => holder.appendChild(node));
-      const harvested = this.extractGrokDomPass(holder);
-      if (harvested) harvested._source = "scroll";
-      return harvested;
-    },
-
     grokCacheCoversDom() {
       if (!this._grokFullChat || this._grokFullChatKey !== this.grokLocationKey()) {
         return false;
@@ -1676,16 +1938,13 @@
           data = await this.fetchGrokChatFromApi();
         } catch (error) {
           console.warn(
-            "Grok full-thread API failed; scrolling the chat instead.",
+            "Grok full-thread API failed. Nothing will scroll on its own.",
             error
           );
         }
         if (!data || !data.messages.length) {
-          try {
-            data = await this.harvestGrokChatFromDom();
-          } catch (error) {
-            console.warn("Grok scroll harvest failed.", error);
-          }
+          data = this.extractGrokDomPass(document);
+          if (data) data._source = "dom";
         } else if (force && data._incomplete) {
           // The tail was still streaming. One more read before saving it.
           await new Promise((resolve) => setTimeout(resolve, 900));
@@ -1701,6 +1960,10 @@
           } catch (error) {
             console.warn("Grok retry after a partial reply failed.", error);
           }
+        }
+        if (data && data._source === "api" && data.messages.length) {
+          this.reapplyGrokKeeps(data);
+          this.keepVisibleGrokMatches(data);
         }
         if (!data || !data.messages.length) return null;
 
@@ -2400,7 +2663,7 @@
         buttons.forEach((button) => {
           button.disabled = true;
         });
-        if (buttons[0]) buttons[0].textContent = "Loading full chat…";
+        if (buttons[0]) buttons[0].textContent = "Loading…";
         let loaded = null;
         try {
           loaded = await ChatExporter.ensureGrokFullChat({ force: true });
@@ -2412,9 +2675,17 @@
             button.textContent = previousLabels[index];
           });
         }
-        if (!loaded || loaded._source !== "api" || loaded._incomplete) {
+        if (!loaded || loaded._source !== "api") {
           alert(
             "Grok didn't return the full thread, so this file may be missing messages. Scroll the chat once from top to bottom, then export again."
+          );
+        } else if (loaded._pairBreak) {
+          alert(
+            "A reply could not be kept with the message that triggered it. Nothing was dropped from the middle, but this file is marked incomplete. Wait for the chat to finish, then export again."
+          );
+        } else if (loaded._incomplete) {
+          alert(
+            "A reply was still generating. Every finished turn is in the file. Export again after that reply finishes if you need it whole."
           );
         }
       }
@@ -2657,6 +2928,28 @@
         container.appendChild(scrollStatus);
       }
 
+      if (CURRENT_PLATFORM === GROK) {
+        const matchStatus = document.createElement("span");
+        matchStatus.id = "ai-exporter-match-status";
+        matchStatus.textContent = "scroll to match";
+        matchStatus.title =
+          "Scroll the chat yourself. A reply is kept when its bubble matches. This page will not jump.";
+        Utils.applyStyles(matchStatus, {
+          marginRight: "10px",
+          padding: "4px 6px",
+          fontSize: "10px",
+          fontWeight: "800",
+          color: "#8a5a00",
+          backgroundColor: "#fff6e0",
+          border: "1px solid #f0d9a0",
+          borderRadius: "4px",
+          alignSelf: "center",
+          userSelect: "none",
+          whiteSpace: "nowrap",
+        });
+        container.appendChild(matchStatus);
+      }
+
       // --- 2. Markdown Button ---
       const markdownButton = document.createElement("button");
       markdownButton.id = "export-markdown-btn";
@@ -2720,6 +3013,9 @@
       container.appendChild(settingsButton);
 
       document.body.appendChild(container);
+      if (CURRENT_PLATFORM === GROK && ChatExporter._grokFullChat) {
+        ChatExporter.keepVisibleGrokMatches(ChatExporter._grokFullChat);
+      }
     },
 
     /**
@@ -3693,8 +3989,13 @@
           ChatExporter._grokFullChat = null;
           ChatExporter._grokFullChatKey = null;
           ChatExporter._grokCacheAt = 0;
+          ChatExporter._grokKeptBubbles = new Map();
           ChatExporter.ensureGrokFullChat({ force: true });
         }, 1000);
+      }
+
+      if (CURRENT_PLATFORM === GROK) {
+        ChatExporter.watchGrokMatches();
       }
 
       // To have a uniform look regardless if light or dark theme is used
