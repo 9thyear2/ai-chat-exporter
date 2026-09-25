@@ -1041,28 +1041,32 @@
         const isUser = item.matches(GROK_USER_INDICATOR);
         const author = isUser ? "user" : "ai";
         const messageContentElem = item.querySelector(GROK_CONTENT_SELECTOR);
+        const fallbackText = (item.innerText || "").trim();
+        if (!messageContentElem && !fallbackText) continue;
 
-        if (!messageContentElem) continue;
-
-        // Use the narrower .response-content-markdown for the text preview (outline/TOC),
-        // but the full .message-bubble for HTML conversion (so code blocks are included).
-        const textSourceElem = isUser
-          ? messageContentElem
-          : item.querySelector(".response-content-markdown") ||
-            messageContentElem;
+        const textSourceElem = messageContentElem
+          ? isUser
+            ? messageContentElem
+            : item.querySelector(".response-content-markdown") ||
+              messageContentElem
+          : null;
 
         const messageId = `${author}-${chatIndex}-${(item.id || "").replace(/^response-/, "") || "dom"}`;
 
-        const clonedContent = isUser
-          ? messageContentElem
-          : messageContentElem.cloneNode(true);
+        const clonedContent = messageContentElem
+          ? isUser
+            ? messageContentElem
+            : messageContentElem.cloneNode(true)
+          : null;
 
         messages.push({
           id: messageId,
           responseId: (item.id || "").replace(/^response-/, ""),
           author: author,
           contentHtml: clonedContent,
-          contentText: textSourceElem.innerText.trim(),
+          contentText: textSourceElem
+            ? textSourceElem.innerText.trim()
+            : fallbackText,
           timestamp: new Date(),
           originalIndex: chatIndex,
         });
@@ -1141,17 +1145,22 @@
       const headers = { Accept: "application/json" };
       if (body) headers["Content-Type"] = "application/json";
 
-      const viaFetch = () =>
-        fetch(absolute, {
+      const viaFetch = () => {
+        const fetchOptions = {
           method,
           credentials: "include",
           headers,
           body: body ? JSON.stringify(body) : undefined,
-        }).then(async (res) => ({
+        };
+        if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) {
+          fetchOptions.signal = AbortSignal.timeout(20000);
+        }
+        return fetch(absolute, fetchOptions).then(async (res) => ({
           ok: res.ok,
           status: res.status,
           text: await res.text(),
         }));
+      };
 
       if (typeof GM_xmlhttpRequest !== "function") return viaFetch();
 
@@ -1162,6 +1171,7 @@
           headers,
           data: body ? JSON.stringify(body) : undefined,
           anonymous: false,
+          timeout: 20000,
           onload: (res) =>
             resolve({
               ok: res.status >= 200 && res.status < 300,
@@ -1332,26 +1342,31 @@
         .sort(byTime);
       if (!roots.length) return timeOrdered;
 
-      let root = roots[0];
-      if (roots.length > 1) {
-        root = roots
-          .slice()
-          .sort((a, b) => latestTime(b) - latestTime(a) || byTime(a, b))[0];
-      }
+      const walkFrom = (start) => {
+        const chain = [];
+        const guard = new Set();
+        let node = start;
+        while (node && node.responseId && !guard.has(node.responseId)) {
+          guard.add(node.responseId);
+          chain.push(node);
+          const kids = children.get(node.responseId) || [];
+          node = kids.length ? pickChild(kids) : null;
+        }
+        return chain;
+      };
 
-      const chain = [];
-      const guard = new Set();
-      let node = root;
-      while (node && node.responseId && !guard.has(node.responseId)) {
-        guard.add(node.responseId);
-        chain.push(node);
-        const kids = children.get(node.responseId) || [];
-        node = kids.length ? pickChild(kids) : null;
+      // Each root is its own thread. Walk them separately so a second thread
+      // cannot land between a question and its reply.
+      const emitted = new Set();
+      const ordered = [];
+      for (const start of roots) {
+        for (const node of walkFrom(start)) {
+          if (emitted.has(node.responseId)) continue;
+          emitted.add(node.responseId);
+          ordered.push(node);
+        }
       }
-
-      // Parent links didn't form a thread. Time order is the safe fallback.
-      if (chain.length < 2 && byId.size > 2) return timeOrdered;
-      return chain;
+      return ordered.length ? ordered : timeOrdered;
     },
 
     buildGrokChatFromResponses(rawTitle, responses) {
@@ -1372,7 +1387,7 @@
           // Keep an empty user turn so the following reply stays with its question.
           if (author !== "user") continue;
         }
-        const body = content || "[empty message]";
+        const body = content || "";
         messages.push({
           id: `${author}-${chatIndex}-${responseId || messages.length}`,
           responseId,
@@ -1380,6 +1395,7 @@
           contentHtml: null,
           contentMarkdown: body,
           contentText: body,
+          partial: !!resp.partial,
           timestamp: resp.createTime ? new Date(resp.createTime) : new Date(),
           originalIndex: chatIndex,
         });
@@ -1395,6 +1411,7 @@
       return {
         _raw_title: chatTitle,
         _source: "api",
+        _incomplete: !!(messages[messages.length - 1] && messages[messages.length - 1].partial),
         title: parsed.title,
         tags: parsed.tags,
         author: GROK,
@@ -1412,15 +1429,17 @@
       const seen = new Set();
       let title = "";
       let pageToken = "";
+      let truncated = false;
       for (let page = 0; page < 40; page++) {
         const url =
           `/rest/app-chat/share_links/${encoded}` +
           (pageToken ? `?pageToken=${encodeURIComponent(pageToken)}` : "");
         const data = await this.grokRequestJson(url);
         if (!data) {
-          return page === 0
-            ? null
-            : this.buildGrokChatFromResponses(title, responses);
+          if (page === 0) return null;
+          const partial = this.buildGrokChatFromResponses(title, responses);
+          if (partial) partial._incomplete = true;
+          return partial;
         }
         title =
           title ||
@@ -1434,9 +1453,15 @@
         }
         const next = data.nextPageToken || data.next_page_token || "";
         if (!next || next === pageToken) break;
+        if (page === 39) {
+          truncated = true;
+          break;
+        }
         pageToken = next;
       }
-      return this.buildGrokChatFromResponses(title, responses);
+      const built = this.buildGrokChatFromResponses(title, responses);
+      if (built && truncated) built._incomplete = true;
+      return built;
     },
 
     async fetchGrokPrivateChat(conversationId) {
@@ -1444,8 +1469,7 @@
       const detail = await this.grokRequestJson(
         `/rest/app-chat/conversations_v2/${encoded}`
       );
-      if (!detail) return null;
-      const conversation = detail.conversation || detail;
+      const conversation = (detail && (detail.conversation || detail)) || {};
       const title =
         (conversation && (conversation.title || conversation.name)) || "";
       const nodesPayload = await this.grokRequestJson(
@@ -1471,13 +1495,22 @@
           `/rest/app-chat/conversations/${encoded}/load-responses`,
           { method: "POST", body: { responseIds: batch } }
         );
-        if (!payload) return null;
-        for (const resp of payload.responses || []) {
+        if (!payload) {
+          const partial = this.buildGrokChatFromResponses(title, [...byId.values()]);
+          if (partial) partial._incomplete = true;
+          return partial;
+        }
+        for (const resp of payload.responses ||
+          payload.responseList ||
+          payload.messages ||
+          []) {
           if (resp && resp.responseId) byId.set(resp.responseId, resp);
         }
       }
       const ordered = responseIds.map((id) => byId.get(id)).filter(Boolean);
-      return this.buildGrokChatFromResponses(title, ordered);
+      const built = this.buildGrokChatFromResponses(title, ordered);
+      if (built && ordered.length < responseIds.length) built._incomplete = true;
+      return built;
     },
 
     async fetchGrokChatFromApi() {
@@ -1501,6 +1534,36 @@
         node = node.parentElement;
       }
       return document.querySelector(".scrollbar-gutter-stable");
+    },
+
+    async scrollGrokToResponse(responseId) {
+      if (!responseId) return;
+      const selector = `response-${responseId}`;
+      const existing = document.getElementById(selector);
+      if (existing) {
+        existing.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
+      const scroller = this.findGrokScroller();
+      if (!scroller) return;
+      const previousTop = scroller.scrollTop;
+      const step = Math.max(240, Math.floor(scroller.clientHeight * 0.65));
+      let y = 0;
+      for (let i = 0; i < 250; i++) {
+        scroller.scrollTop = y;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const found = document.getElementById(selector);
+        if (found) {
+          found.scrollIntoView({ behavior: "smooth", block: "center" });
+          return;
+        }
+        const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        if (y >= max - 1) break;
+        const next = Math.min(max, y + step);
+        if (next === y) break;
+        y = next;
+      }
+      scroller.scrollTop = previousTop;
     },
 
     async harvestGrokChatFromDom() {
@@ -1574,6 +1637,15 @@
 
     scheduleGrokFullLoad() {
       if (CURRENT_PLATFORM !== GROK) return;
+      // Already have this thread, and every bubble on screen is part of it.
+      // Don't poll: a reload rebuilds the outline and would wipe a search.
+      if (
+        this._grokFullChat &&
+        this._grokFullChatKey === this.grokLocationKey() &&
+        this.grokCacheCoversDom()
+      ) {
+        return;
+      }
       clearTimeout(this._grokRefreshTimer);
       this._grokRefreshTimer = setTimeout(() => {
         this.ensureGrokFullChat({ force: false });
@@ -1585,11 +1657,17 @@
       const cacheFresh =
         this._grokFullChat &&
         this._grokFullChatKey === key &&
-        Date.now() - this._grokCacheAt < 12000 &&
         this.grokCacheCoversDom();
       if (!force && cacheFresh) return this._grokFullChat;
+
       if (this._grokLoadPromise && this._grokLoadKey === key) {
-        return this._grokLoadPromise;
+        const pending = this._grokLoadPromise;
+        const pendingResult = await pending;
+        if (!force) return pendingResult;
+        // Export must not reuse a fetch that started while a reply was still streaming.
+        if (this._grokLoadPromise && this._grokLoadPromise !== pending) {
+          return this._grokLoadPromise;
+        }
       }
 
       const run = (async () => {
@@ -1608,15 +1686,27 @@
           } catch (error) {
             console.warn("Grok scroll harvest failed.", error);
           }
+        } else if (force && data._incomplete) {
+          // The tail was still streaming. One more read before saving it.
+          await new Promise((resolve) => setTimeout(resolve, 900));
+          try {
+            const again = await this.fetchGrokChatFromApi();
+            if (
+              again &&
+              again.messages &&
+              again.messages.length >= data.messages.length
+            ) {
+              data = again;
+            }
+          } catch (error) {
+            console.warn("Grok retry after a partial reply failed.", error);
+          }
         }
         if (!data || !data.messages.length) return null;
 
         const previous = this._grokFullChatKey === key ? this._grokFullChat : null;
         const changed =
-          !previous ||
-          previous.messages.length !== data.messages.length ||
-          previous.messages[previous.messages.length - 1].contentText !==
-            data.messages[data.messages.length - 1].contentText;
+          !previous || !ChatExporter.sameMessageBodies(previous, data);
         this._grokFullChat = data;
         this._grokFullChatKey = key;
         this._grokCacheAt = Date.now();
@@ -1631,6 +1721,18 @@
       } finally {
         if (this._grokLoadPromise === run) this._grokLoadPromise = null;
       }
+    },
+
+    sameMessageBodies(left, right) {
+      if (!left || !right || left.messages.length !== right.messages.length) {
+        return false;
+      }
+      for (let i = 0; i < left.messages.length; i++) {
+        const a = left.messages[i];
+        const b = right.messages[i];
+        if (a.author !== b.author || a.contentText !== b.contentText) return false;
+      }
+      return true;
     },
 
     markdownForMessage(msg, turndownServiceInstance) {
@@ -1733,7 +1835,9 @@
         date: chatData.exportedAt.toISOString(),
         url: chatData.threadUrl,
         messages: chatData.messages.map((msg) => ({
-          id: msg.id.split("-").slice(0, 2).join("-"), // Keep the ID for reference in JSON
+          id: msg.responseId
+            ? `${msg.author}-${msg.responseId}`
+            : msg.id.split("-").slice(0, 2).join("-"),
           author: msg.author,
           content: processMessageContent(msg),
         })),
@@ -2293,25 +2397,13 @@
           document.getElementById("export-json-btn"),
         ].filter(Boolean);
         const previousLabels = buttons.map((button) => button.textContent);
-        const boxes = [
-          ...document.querySelectorAll(
-            `#${OUTLINE_CONTAINER_ID} .outline-item-checkbox`
-          ),
-        ];
-        const partialSelection =
-          boxes.length > 0 && boxes.some((box) => !box.checked);
-        const checkedPreviews = partialSelection
-          ? boxes
-              .filter((box) => box.checked)
-              .map((box) => box.dataset.preview || "")
-              .filter(Boolean)
-          : null;
         buttons.forEach((button) => {
           button.disabled = true;
         });
         if (buttons[0]) buttons[0].textContent = "Loading full chat…";
+        let loaded = null;
         try {
-          await ChatExporter.ensureGrokFullChat({ force: true });
+          loaded = await ChatExporter.ensureGrokFullChat({ force: true });
         } catch (error) {
           console.error("Could not load the full Grok thread.", error);
         } finally {
@@ -2320,18 +2412,10 @@
             button.textContent = previousLabels[index];
           });
         }
-        if (checkedPreviews) {
-          document
-            .querySelectorAll(`#${OUTLINE_CONTAINER_ID} .outline-item-checkbox`)
-            .forEach((box) => {
-              const preview = box.dataset.preview || "";
-              box.checked = checkedPreviews.some(
-                (saved) =>
-                  saved &&
-                  (preview.startsWith(saved.slice(0, 80)) ||
-                    saved.startsWith(preview.slice(0, 80)))
-              );
-            });
+        if (!loaded || loaded._source !== "api" || loaded._incomplete) {
+          alert(
+            "Grok didn't return the full thread, so this file may be missing messages. Scroll the chat once from top to bottom, then export again."
+          );
         }
       }
 
@@ -2703,6 +2787,11 @@
         freshChatData._raw_title !== ChatExporter._currentChatData._raw_title ||
         freshChatData.messages.length !==
           ChatExporter._currentChatData.messages.length ||
+        (CURRENT_PLATFORM === GROK &&
+          !ChatExporter.sameMessageBodies(
+            freshChatData,
+            ChatExporter._currentChatData
+          )) ||
         (freshChatData.messages.length > 0 &&
           ChatExporter._currentChatData.messages.length > 0 &&
           freshChatData.messages[freshChatData.messages.length - 1]
@@ -2733,6 +2822,23 @@
       }
 
       // Clear existing content safely to avoid TrustedHTML error
+      const previousBoxes = [
+        ...outlineContainer.querySelectorAll(".outline-item-checkbox"),
+      ];
+      const hadPreviousOutline = previousBoxes.length > 0;
+      const seenSelectionKeys = new Set(
+        previousBoxes.map(
+          (box) => box.dataset.responseId || box.dataset.messageId
+        )
+      );
+      const checkedSelectionKeys = new Set(
+        previousBoxes
+          .filter((box) => box.checked)
+          .map((box) => box.dataset.responseId || box.dataset.messageId)
+      );
+      const preservedSearch =
+        (outlineContainer.querySelector("#outline-search-input") || {}).value ||
+        "";
       while (outlineContainer.firstChild) {
         outlineContainer.removeChild(outlineContainer.firstChild);
       }
@@ -2868,7 +2974,13 @@
           checkbox.checked = true; // Default to checked
           checkbox.className = "outline-item-checkbox"; // Add class for easy selection
           checkbox.dataset.messageId = msg.id; // Store message ID on checkbox
+          checkbox.dataset.responseId = msg.responseId || "";
           checkbox.dataset.preview = (msg.contentText || "").slice(0, 180);
+          const selectionKey = msg.responseId || msg.id;
+          checkbox.checked =
+            !hadPreviousOutline ||
+            !seenSelectionKeys.has(selectionKey) ||
+            checkedSelectionKeys.has(selectionKey);
           Utils.applyStyles(checkbox, OUTLINE_CHECKBOX_PROPS);
           checkbox.onchange = (e) => {
             // Update master checkbox state based on individual checkboxes
@@ -2911,17 +3023,12 @@
             const message = ChatExporter._currentChatData.messages.find(
               (m) => m.id === msg.id
             );
-            const mounted =
-              (message?.responseId &&
-                document.getElementById(`response-${message.responseId}`)) ||
-              null;
-            const messageElement =
-              mounted ||
-              (message?.contentHtml && message.contentHtml.scrollIntoView
-                ? message.contentHtml
-                : null);
-            if (messageElement) {
-              messageElement.scrollIntoView({
+            if (message && message.responseId) {
+              ChatExporter.scrollGrokToResponse(message.responseId);
+              return;
+            }
+            if (message && message.contentHtml && message.contentHtml.scrollIntoView) {
+              message.contentHtml.scrollIntoView({
                 behavior: "smooth",
                 block: "start",
               });
@@ -2937,11 +3044,14 @@
         } else {
           // For AI responses, if they follow a selected user message, also add them to selected IDs
           // This is a pre-population, actual selection is determined on export.
-          const prevUserMessage = ChatExporter._currentChatData.messages.find(
-            (m, i) =>
-              i < ChatExporter._currentChatData.messages.indexOf(msg) &&
-              m.author === "user"
-          );
+          let prevUserMessage = null;
+          const msgIndex = ChatExporter._currentChatData.messages.indexOf(msg);
+          for (let i = msgIndex - 1; i >= 0; i--) {
+            if (ChatExporter._currentChatData.messages[i].author === "user") {
+              prevUserMessage = ChatExporter._currentChatData.messages[i];
+              break;
+            }
+          }
           if (
             prevUserMessage &&
             ChatExporter._selectedMessageIds.has(prevUserMessage.id)
@@ -3076,6 +3186,10 @@
         updateSelectedCountDisplay();
       };
       // --- End Search Bar Logic ---
+      if (preservedSearch) {
+        searchInput.value = preservedSearch;
+        searchInput.dispatchEvent(new Event("input"));
+      }
 
       // Ensure visibility based on collapse state
       if (UIManager._outlineIsCollapsed) {
