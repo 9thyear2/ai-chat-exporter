@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.4
+// @version      3.3.5
 // @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Grok loads the full thread, then keeps a reply when you scroll its bubble into view.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -26,7 +26,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.4";
+  const EXPORTER_VERSION = "3.3.5";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1601,8 +1601,15 @@
       const dspan = D.length - dStart;
       if (span > dspan * 1.45 + 120) return null;
       if (dspan > span * 1.45 + 120) return null;
-      const cut = api.idxs[headAt];
+      let cut = api.idxs[headAt];
       if (typeof cut !== "number" || cut < 0 || cut > raw.length) return null;
+      // A folded link keeps the label only, so the cut lands on the label.
+      // Step back to the '[' or the slice is a broken link and will not match.
+      const linkStart = raw.lastIndexOf("[", cut);
+      if (linkStart >= 0 && linkStart < cut) {
+        const link = /^\[[^\]]+\]\([^)]*\)/.exec(raw.slice(linkStart));
+        if (link && cut < linkStart + link[0].length) cut = linkStart;
+      }
       const prefix = raw.slice(0, cut);
       if (/[\r\n]/.test(prefix)) return null;
       if (cut > 0 && /[A-Za-z0-9]/.test(raw.charAt(cut - 1))) return null;
