@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.3
+// @version      3.3.4
 // @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Grok loads the full thread, then keeps a reply when you scroll its bubble into view.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -26,7 +26,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.3";
+  const EXPORTER_VERSION = "3.3.4";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1641,7 +1641,8 @@
 
     /**
      * Read only the bubbles already on screen. Never changes scroll position.
-     * A match is kept. A partial paint is ignored until you scroll it in whole.
+     * A longer look at the same reply replaces a shorter one, so a fragment
+     * from a fast scrollbar drag cannot stay locked.
      */
     keepVisibleGrokMatches(chat) {
       if (!chat || chat._source !== "api" || !chat.messages) {
@@ -1654,11 +1655,45 @@
         const domText = bubbles.get(msg.responseId);
         const raw = typeof msg._apiMessage === "string" ? msg._apiMessage : "";
         if (!domText || !raw) continue;
+        const prev = this._grokKeptBubbles.get(msg.responseId);
+        const domLen = domText.length;
+        if (prev && prev.domLen && domLen < prev.domLen - 40) continue;
         const cut = this.grokBubbleCut(raw, domText);
         if (typeof cut !== "number") continue;
+        if (
+          prev &&
+          prev.cut === 0 &&
+          domLen <= (prev.domLen || 0) + 40
+        ) {
+          continue;
+        }
+        if (
+          prev &&
+          typeof prev.cut === "number" &&
+          prev.cut > 0 &&
+          cut > prev.cut &&
+          domLen <= (prev.domLen || 0) + 40
+        ) {
+          continue;
+        }
         if (cut === 0) {
+          if (msg._textSource === "bubble") {
+            const restored = this.grokCleanMessage(
+              Object.assign({}, msg._resp || {}, { message: raw })
+            );
+            if (restored) {
+              msg.contentMarkdown = restored;
+              msg.contentText = restored;
+              delete msg._textSource;
+            }
+          }
           msg._bubbleSeen = true;
-          this._grokKeptBubbles.set(msg.responseId, { raw: raw, seen: true });
+          this._grokKeptBubbles.set(msg.responseId, {
+            raw: raw,
+            seen: true,
+            cut: 0,
+            domLen: domLen,
+          });
           continue;
         }
         const sliced = raw.slice(cut).replace(/^\s+/, "");
@@ -1676,6 +1711,8 @@
           raw: raw,
           cleaned: cleaned,
           seen: true,
+          cut: cut,
+          domLen: domLen,
         });
       }
       this.updateGrokMatchStatus(chat);
@@ -1719,24 +1756,60 @@
     watchGrokMatches() {
       if (this._grokMatchWatch || CURRENT_PLATFORM !== GROK) return;
       this._grokMatchWatch = true;
-      const kick = () => {
+      let lastTop = null;
+      let lastAt = 0;
+      let fastUntil = 0;
+      const topOf = () => {
+        const root = this.findGrokScroller();
+        if (root && root.scrollHeight > root.clientHeight + 40) return root.scrollTop;
+        return window.scrollY || 0;
+      };
+      const markSpeed = () => {
+        const now = performance.now();
+        const top = topOf();
+        if (lastTop !== null) {
+          const dy = Math.abs(top - lastTop);
+          const dt = now - lastAt;
+          // One jump bigger than a screen. A steady pass still matches as it goes.
+          if (dy > 1200 && dt < 250) fastUntil = now + 200;
+        }
+        lastTop = top;
+        lastAt = now;
+      };
+      const matchNow = () => {
         const chat = this._grokFullChat;
         if (!chat || this._grokFullChatKey !== this.grokLocationKey()) return;
         this.keepVisibleGrokMatches(chat);
+      };
+      const settle = () => {
+        if (performance.now() < fastUntil) {
+          this._grokSettleTimer = setTimeout(settle, 80);
+          return;
+        }
+        matchNow();
+      };
+      const kick = (event) => {
+        if (event && event.type === "scroll") markSpeed();
+        if (performance.now() < fastUntil) {
+          clearTimeout(this._grokSettleTimer);
+          this._grokSettleTimer = setTimeout(settle, 220);
+          return;
+        }
+        matchNow();
       };
       // Capture in the scroll event itself. A debounced read misses bubbles
       // the virtualizer unmounts as soon as you scroll past them.
       window.addEventListener("scroll", kick, { passive: true, capture: true });
       window.addEventListener(
         "scroll",
-        () => requestAnimationFrame(kick),
+        () => requestAnimationFrame(() => kick({ type: "scroll" })),
         { passive: true, capture: true }
       );
       const attach = () => {
         const root = this.findGrokScroller();
         if (!root || root === this._grokObserved) return;
         if (this._grokMatchObserver) this._grokMatchObserver.disconnect();
-        const obs = new MutationObserver(kick);
+        const obs = new MutationObserver(() => kick());
         obs.observe(root, { childList: true, subtree: true });
         this._grokMatchObserver = obs;
         this._grokObserved = root;
