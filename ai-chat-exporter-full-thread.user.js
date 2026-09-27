@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.2
+// @version      3.3.3
 // @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Grok loads the full thread, then keeps a reply when you scroll its bubble into view.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -26,7 +26,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.2";
+  const EXPORTER_VERSION = "3.3.3";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1502,7 +1502,13 @@
         if (link) {
           const label = link[1];
           for (let k = 0; k < label.length; k++) {
-            out.push(label.charAt(k).toLowerCase());
+            const ch = label.charAt(k);
+            if ("`*_#>|".indexOf(ch) !== -1) continue;
+            if (/\s/.test(ch)) {
+              pushSpace();
+              continue;
+            }
+            out.push(ch.toLowerCase());
             idxs.push(i + 1 + k);
           }
           i += link[0].length;
@@ -1543,9 +1549,11 @@
      */
     grokBubbleCut(apiText, domText) {
       const soften = (value) =>
-        String(value || "").replace(/^[ \t]*([-*_])\1{2,}[ \t]*$/gm, (line) =>
-          " ".repeat(line.length)
-        );
+        String(value || "")
+          .replace(/^[ \t]*([-*_])\1{2,}[ \t]*$/gm, (line) =>
+            " ".repeat(line.length)
+          )
+          .replace(/^[ \t]*[-*+][ \t]+/gm, (mark) => " ".repeat(mark.length));
       const raw = soften(apiText);
       const seen = soften(
         String(domText || "").replace(
