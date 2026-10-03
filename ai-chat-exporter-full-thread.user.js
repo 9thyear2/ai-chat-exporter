@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.5
+// @version      3.3.6
 // @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Grok loads the full thread, then keeps a reply when you scroll its bubble into view.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -26,7 +26,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.5";
+  const EXPORTER_VERSION = "3.3.6";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1193,7 +1193,7 @@
       if (!res.ok) return null;
       try {
         return JSON.parse(res.text);
-      } catch (e) {
+      } catch {
         return null;
       }
     },
@@ -1218,6 +1218,7 @@
       const hadCitation = /<grok:render\b/i.test(text);
       text = text
         .replace(/<grok:render\b[^>]*>[\s\S]*?<\/grok:render>/gi, "")
+        .replace(/<grok\b[^>]*\/>/gi, "")
         .replace(/<\/?grok:[^>]+>/gi, "")
         .replace(/\n{3,}/g, "\n\n")
         .trim();
@@ -1304,8 +1305,9 @@
       }
       if (!byId.size) return [];
 
-      const byTime = (a, b) =>
-        new Date(a.createTime || 0).getTime() - new Date(b.createTime || 0).getTime();
+      const byTime = (left, right) =>
+        new Date(left.createTime || 0).getTime() -
+        new Date(right.createTime || 0).getTime();
       const timeOrdered = [...byId.values()].sort(byTime);
       const children = new Map();
       for (const resp of byId.values()) {
@@ -1331,8 +1333,8 @@
         return pool
           .slice()
           .sort(
-            (a, b) =>
-              latestTime(b) - latestTime(a) || byTime(a, b)
+            (left, right) =>
+              latestTime(right) - latestTime(left) || byTime(left, right)
           )[0];
       };
 
@@ -1481,62 +1483,74 @@
     },
 
     grokFoldMap(text) {
-      const s = String(text || "");
-      const out = [];
-      const idxs = [];
-      let i = 0;
-      const pushSpace = () => {
-        if (out.length && out[out.length - 1] !== " ") {
-          out.push(" ");
-          idxs.push(Math.min(i, s.length));
+      const source = String(text || "");
+      const foldedCharacters = [];
+      const sourceIndexes = [];
+      let sourceIndex = 0;
+      const pushCollapsedSpace = () => {
+        if (
+          foldedCharacters.length &&
+          foldedCharacters[foldedCharacters.length - 1] !== " "
+        ) {
+          foldedCharacters.push(" ");
+          sourceIndexes.push(Math.min(sourceIndex, source.length));
         }
       };
-      while (i < s.length) {
-        if (s.startsWith("```", i)) {
-          const nl = s.indexOf("\n", i);
-          i = nl === -1 ? Math.min(i + 3, s.length) : nl + 1;
-          pushSpace();
+      while (sourceIndex < source.length) {
+        if (source.startsWith("```", sourceIndex)) {
+          const newlineIndex = source.indexOf("\n", sourceIndex);
+          if (newlineIndex === -1) {
+            sourceIndex = Math.min(sourceIndex + 3, source.length);
+          } else {
+            sourceIndex = newlineIndex + 1;
+          }
+          pushCollapsedSpace();
           continue;
         }
-        const link = /^\[([^\]]+)\]\([^)]*\)/.exec(s.slice(i));
-        if (link) {
-          const label = link[1];
-          for (let k = 0; k < label.length; k++) {
-            const ch = label.charAt(k);
-            if ("`*_#>|".indexOf(ch) !== -1) continue;
-            if (/\s/.test(ch)) {
-              pushSpace();
+
+        const linkMatch = /^\[([^\]]+)\]\([^)]*\)/.exec(source.slice(sourceIndex));
+        if (linkMatch) {
+          const label = linkMatch[1];
+          for (let labelIndex = 0; labelIndex < label.length; labelIndex++) {
+            const labelCharacter = label.charAt(labelIndex);
+            if ("`*_#>|".indexOf(labelCharacter) !== -1) continue;
+            if (/\s/.test(labelCharacter)) {
+              pushCollapsedSpace();
               continue;
             }
-            out.push(ch.toLowerCase());
-            idxs.push(i + 1 + k);
+            foldedCharacters.push(labelCharacter.toLowerCase());
+            sourceIndexes.push(sourceIndex + 1 + labelIndex);
           }
-          i += link[0].length;
+          sourceIndex += linkMatch[0].length;
           continue;
         }
-        const ch = s.charAt(i);
-        if ("`*_#>|".indexOf(ch) !== -1) {
-          i += 1;
+
+        const character = source.charAt(sourceIndex);
+        if ("`*_#>|".indexOf(character) !== -1) {
+          sourceIndex += 1;
           continue;
         }
-        if (/\s/.test(ch)) {
-          pushSpace();
-          i += 1;
+        if (/\s/.test(character)) {
+          pushCollapsedSpace();
+          sourceIndex += 1;
           continue;
         }
-        out.push(ch.toLowerCase());
-        idxs.push(i);
-        i += 1;
+        foldedCharacters.push(character.toLowerCase());
+        sourceIndexes.push(sourceIndex);
+        sourceIndex += 1;
       }
-      while (out[0] === " ") {
-        out.shift();
-        idxs.shift();
+      while (foldedCharacters[0] === " ") {
+        foldedCharacters.shift();
+        sourceIndexes.shift();
       }
-      while (out.length && out[out.length - 1] === " ") {
-        out.pop();
-        idxs.pop();
+      while (
+        foldedCharacters.length &&
+        foldedCharacters[foldedCharacters.length - 1] === " "
+      ) {
+        foldedCharacters.pop();
+        sourceIndexes.pop();
       }
-      return { folded: out.join(""), idxs: idxs };
+      return { folded: foldedCharacters.join(""), idxs: sourceIndexes };
     },
 
     /**
@@ -1548,72 +1562,85 @@
      * not replace the saved text.
      */
     grokBubbleCut(apiText, domText) {
-      const soften = (value) =>
+      const blankLinesTheBubbleOmits = (value) =>
         String(value || "")
           .replace(/^[ \t]*([-*_])\1{2,}[ \t]*$/gm, (line) =>
             " ".repeat(line.length)
           )
-          .replace(/^[ \t]*[-*+][ \t]+/gm, (mark) => " ".repeat(mark.length));
-      const raw = soften(apiText);
-      const seen = soften(
+          .replace(/^[ \t]*[-*+][ \t]+/gm, (mark) => " ".repeat(mark.length))
+          .replace(/<grok\b[^>]*\/>/gi, (tag) => " ".repeat(tag.length))
+          .replace(/<grok:render\b[^>]*>[\s\S]*?<\/grok:render>/gi, (tag) =>
+            " ".repeat(tag.length)
+          );
+      const savedText = blankLinesTheBubbleOmits(apiText);
+      const bubbleText = blankLinesTheBubbleOmits(
         String(domText || "").replace(
           /\b(Copy|Copied|Wrap|Collapse|Run|Show more|Show less)\b/g,
           " "
         )
       );
-      const api = this.grokFoldMap(raw);
-      const dom = this.grokFoldMap(seen);
-      const A = api.folded;
-      const D = dom.folded;
-      if (!D || D.length < 8 || !A) return null;
+      const foldedSaved = this.grokFoldMap(savedText);
+      const foldedBubble = this.grokFoldMap(bubbleText);
+      const savedFold = foldedSaved.folded;
+      const bubbleFold = foldedBubble.folded;
+      if (!bubbleFold || bubbleFold.length < 8 || !savedFold) return null;
 
-      const headLenFor = (from) => Math.min(48, D.length - from);
-      let headAt = -1;
-      let dStart = 0;
-      const chromeLimit = Math.min(100, Math.max(0, D.length - 8));
-      for (let s = 0; s <= chromeLimit; ) {
-        const len = headLenFor(s);
-        if (len < 8) break;
-        const at = A.indexOf(D.slice(s, s + len));
-        if (at >= 0) {
-          headAt = at;
-          dStart = s;
+      let headIndex = -1;
+      let bubbleStart = 0;
+      const chromeLimit = Math.min(100, Math.max(0, bubbleFold.length - 8));
+      for (let probeFrom = 0; probeFrom <= chromeLimit; ) {
+        const headLength = Math.min(48, bubbleFold.length - probeFrom);
+        if (headLength < 8) break;
+        const foundAt = savedFold.indexOf(
+          bubbleFold.slice(probeFrom, probeFrom + headLength)
+        );
+        if (foundAt >= 0) {
+          headIndex = foundAt;
+          bubbleStart = probeFrom;
           break;
         }
-        const next = D.indexOf(" ", s + 1);
-        if (next < 0) break;
-        s = next + 1;
+        const nextSpace = bubbleFold.indexOf(" ", probeFrom + 1);
+        if (nextSpace < 0) break;
+        probeFrom = nextSpace + 1;
       }
-      if (headAt < 0) return null;
+      if (headIndex < 0) return null;
 
       // The bubble starts where the saved answer starts. Keep that
       // markdown. A shorter render must not replace it, and a status
       // line jammed on the front does not start at 0.
-      if (headAt === 0) return 0;
+      if (headIndex === 0) return 0;
 
-      const tailLen = Math.min(48, D.length - dStart);
-      const tail = D.slice(-tailLen);
-      const tailAt = A.lastIndexOf(tail);
-      if (tailAt < 0 || tailAt < headAt) return null;
-      const end = tailAt + tailLen;
-      if (end < A.length - 16) return null;
-      const span = end - headAt;
-      const dspan = D.length - dStart;
-      if (span > dspan * 1.45 + 120) return null;
-      if (dspan > span * 1.45 + 120) return null;
-      let cut = api.idxs[headAt];
-      if (typeof cut !== "number" || cut < 0 || cut > raw.length) return null;
+      const tailLength = Math.min(48, bubbleFold.length - bubbleStart);
+      const bubbleTail = bubbleFold.slice(-tailLength);
+      const tailIndex = savedFold.lastIndexOf(bubbleTail);
+      if (tailIndex < 0 || tailIndex < headIndex) return null;
+      const tailEnd = tailIndex + tailLength;
+      if (tailEnd < savedFold.length - 16) return null;
+      const savedSpan = tailEnd - headIndex;
+      const bubbleSpan = bubbleFold.length - bubbleStart;
+      if (savedSpan > bubbleSpan * 1.45 + 120) return null;
+      if (bubbleSpan > savedSpan * 1.45 + 120) return null;
+      let cutIndex = foldedSaved.idxs[headIndex];
+      if (
+        typeof cutIndex !== "number" ||
+        cutIndex < 0 ||
+        cutIndex > savedText.length
+      ) {
+        return null;
+      }
       // A folded link keeps the label only, so the cut lands on the label.
       // Step back to the '[' or the slice is a broken link and will not match.
-      const linkStart = raw.lastIndexOf("[", cut);
-      if (linkStart >= 0 && linkStart < cut) {
-        const link = /^\[[^\]]+\]\([^)]*\)/.exec(raw.slice(linkStart));
-        if (link && cut < linkStart + link[0].length) cut = linkStart;
+      const linkStart = savedText.lastIndexOf("[", cutIndex);
+      if (linkStart >= 0 && linkStart < cutIndex) {
+        const link = /^\[[^\]]+\]\([^)]*\)/.exec(savedText.slice(linkStart));
+        if (link && cutIndex < linkStart + link[0].length) cutIndex = linkStart;
       }
-      const prefix = raw.slice(0, cut);
+      const prefix = savedText.slice(0, cutIndex);
       if (/[\r\n]/.test(prefix)) return null;
-      if (cut > 0 && /[A-Za-z0-9]/.test(raw.charAt(cut - 1))) return null;
-      return cut;
+      if (cutIndex > 0 && /[A-Za-z0-9]/.test(savedText.charAt(cutIndex - 1))) {
+        return null;
+      }
+      return cutIndex;
     },
 
     _grokKeptBubbles: new Map(),
