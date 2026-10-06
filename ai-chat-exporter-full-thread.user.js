@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.6
+// @version      3.3.7
 // @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Grok loads the full thread, then keeps a reply when you scroll its bubble into view.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -26,7 +26,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.6";
+  const EXPORTER_VERSION = "3.3.7";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1562,6 +1562,16 @@
      * not replace the saved text.
      */
     grokBubbleCut(apiText, domText) {
+      const removeCodeBlockChrome = (value) => {
+        const withoutLanguageLine = String(value || "").replace(
+          /(?:^|\n)[ \t]*[A-Za-z0-9_+#.-]{1,32}[ \t]*(?=\n[ \t]*(?:Copy|Copied|Wrap|Collapse|Run|Show more|Show less)[ \t]*(?:\n|$))/gi,
+          ""
+        );
+        return withoutLanguageLine.replace(
+          /^[ \t]*(?:Copy|Copied|Wrap|Collapse|Run|Show more|Show less)[ \t]*$/gim,
+          ""
+        );
+      };
       const blankLinesTheBubbleOmits = (value) =>
         String(value || "")
           .replace(/^[ \t]*([-*_])\1{2,}[ \t]*$/gm, (line) =>
@@ -1573,12 +1583,7 @@
             " ".repeat(tag.length)
           );
       const savedText = blankLinesTheBubbleOmits(apiText);
-      const bubbleText = blankLinesTheBubbleOmits(
-        String(domText || "").replace(
-          /\b(Copy|Copied|Wrap|Collapse|Run|Show more|Show less)\b/g,
-          " "
-        )
-      );
+      const bubbleText = blankLinesTheBubbleOmits(removeCodeBlockChrome(domText));
       const foldedSaved = this.grokFoldMap(savedText);
       const foldedBubble = this.grokFoldMap(bubbleText);
       const savedFold = foldedSaved.folded;
