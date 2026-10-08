@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.8
+// @version      3.3.10
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, or Open WebUI chat into Markdown or JSON. Open WebUI reads the same saved chat JSON as Download → Export chat (.json). No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -50,7 +50,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.8";
+  const EXPORTER_VERSION = "3.3.10";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1488,11 +1488,13 @@
 
       if (!messages.length) return null;
       // A partial flag on a turn the chat already left is a saved cutoff,
-      // not a reply that is still streaming. Only the last turn can be.
+      // not a reply that is still streaming. The bubble is still scrolled
+      // and cut like any other reply.
       for (let index = 0; index < messages.length - 1; index++) {
         const earlierMessage = messages[index];
         if (!earlierMessage.partial) continue;
         earlierMessage.partial = false;
+        earlierMessage._interrupted = true;
       }
       const lastMessage = messages[messages.length - 1];
       const tailStillGenerating = !!(lastMessage && lastMessage.partial);
@@ -1642,9 +1644,8 @@
     /**
      * The rendered bubble is the answer the page shows. It matches the saved
      * message when that bubble is the tail of the saved text and the hidden
-     * prefix is a single line (the jammed status narration). A partial paint
-     * does not reach the end, and a real paragraph has a newline, so neither
-     * is cut. Returns the index to slice at, or null when the bubble must
+     * prefix is the status narration. A partial paint does not reach the end.
+     * A bubble that is only the end of a long answer is not cut. Returns the index to slice at, or null when the bubble must
      * not replace the saved text.
      */
     grokBubbleCut(apiText, domText) {
@@ -1727,7 +1728,19 @@
         if (link && cutIndex < linkStart + link[0].length) cutIndex = linkStart;
       }
       const prefix = savedText.slice(0, cutIndex);
-      if (/[\r\n]/.test(prefix)) return null;
+      // Several short status paragraphs can sit above the answer the page
+      // shows. A long stretch of the real answer must not be cut off.
+      if (/[\r\n]/.test(prefix)) {
+        const statusParagraphs = prefix
+          .split(/\n{2,}/)
+          .map((paragraph) => paragraph.trim())
+          .filter((paragraph) => paragraph.length > 0);
+        const shortStatus =
+          statusParagraphs.length > 0 &&
+          statusParagraphs.length <= 4 &&
+          statusParagraphs.every((paragraph) => paragraph.length <= 420);
+        if (!shortStatus) return null;
+      }
       if (cutIndex > 0 && /[A-Za-z0-9]/.test(savedText.charAt(cutIndex - 1))) {
         return null;
       }
@@ -1769,14 +1782,44 @@
      * A longer look at the same reply replaces a shorter one, so a fragment
      * from a fast scrollbar drag cannot stay locked.
      */
+    /**
+     * The page labels a stopped reply "Interrupted". That label is not part
+     * of the answer. The saved text is everything that was written, so the
+     * file is not still generating. The bubble is still cut like any other.
+     */
+    markInterruptedGrokReplies(chat) {
+      if (!chat || !chat.messages) return;
+      const interruptedIds = new Set();
+      document.querySelectorAll(GROK_MESSAGE_SELECTOR).forEach((item) => {
+        const responseId = (item.id || "").replace(/^response-/, "");
+        if (!responseId) return;
+        const markdown = item.querySelector(GROK_CONTENT_SELECTOR);
+        const markdownText = markdown ? markdown.innerText || "" : "";
+        const outside = (item.innerText || "").replace(markdownText, "");
+        if (/^\s*(?:[·.]{1,3}\s*)?Interrupted\s*$/im.test(outside)) {
+          interruptedIds.add(responseId);
+        }
+      });
+      for (const msg of chat.messages) {
+        if (!interruptedIds.has(msg.responseId)) continue;
+        msg._interrupted = true;
+        msg.partial = false;
+      }
+      const stillGenerating = chat.messages.some((msg) => msg.partial);
+      if (!stillGenerating && !chat._pairBreak) chat._incomplete = false;
+    },
+
     keepVisibleGrokMatches(chat) {
       if (!chat || chat._source !== "api" || !chat.messages) {
         this.updateGrokMatchStatus(chat);
         return chat;
       }
+      this.markInterruptedGrokReplies(chat);
       const bubbles = this.captureVisibleGrokBubbles();
       for (const msg of chat.messages) {
-        if (!msg || msg.author !== "ai" || msg.partial || !msg.responseId) continue;
+        if (!msg || msg.author !== "ai" || !msg.responseId) continue;
+        if (msg._interrupted) msg.partial = false;
+        if (msg.partial) continue;
         const domText = bubbles.get(msg.responseId);
         const raw = typeof msg._apiMessage === "string" ? msg._apiMessage : "";
         if (!domText || !raw) continue;
