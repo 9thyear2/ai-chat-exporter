@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         ChatGPT / Claude / Copilot / Gemini / Grok AI Chat Exporter by RevivalStack
+// @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.7
-// @description  Export your ChatGPT, Claude, Copilot, Gemini or Grok chat into a properly and elegantly formatted Markdown or JSON. Grok loads the full thread, then keeps a reply when you scroll its bubble into view.
+// @version      3.3.8
+// @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, or Open WebUI chat into Markdown or JSON. Open WebUI reads the same saved chat JSON as Download → Export chat (.json). No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
 // @license      MIT License
@@ -12,11 +12,35 @@
 // @match        https://www.copilot.com/*
 // @match        https://gemini.google.com/*
 // @match        https://grok.com/*
+// Open WebUI is self-hosted. The matches below cover localhost, loopback,
+// homelab names, and private LAN addresses. For any other host, add a match
+// line for that site in this header.
+// @match        http://localhost/*
+// @match        https://localhost/*
+// @match        http://127.0.0.1/*
+// @match        https://127.0.0.1/*
+// @match        http://[::1]/*
+// @match        https://[::1]/*
+// @match        http://0.0.0.0/*
+// @match        http://host.docker.internal/*
+// @match        https://host.docker.internal/*
+// @match        http://*.local/*
+// @match        https://*.local/*
+// @match        http://*.localhost/*
+// @match        https://*.localhost/*
+// @match        http://*.home/*
+// @match        https://*.home/*
+// @match        http://*.lan/*
+// @match        https://*.lan/*
+// @match        http://*.internal/*
+// @match        https://*.internal/*
+// @include      /^https?:\/\/(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2[0-9]|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?\/.*$/
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
 // @connect      grok.com
+// @connect      *
 // @noframes
 // Update URLs intentionally omitted so Tampermonkey does not replace this
 // full-thread build with the Greasy Fork 3.1.0 release.
@@ -26,7 +50,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.7";
+  const EXPORTER_VERSION = "3.3.8";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -365,6 +389,56 @@
   const GROK_CONTENT_SELECTOR = ".response-content-markdown";
   const GROK_USER_INDICATOR = ".items-end";
 
+  const OPEN_WEBUI = "openwebui";
+
+  function hostLooksLikeLocalOpenWebUI(hostname) {
+    const host = String(hostname || "")
+      .toLowerCase()
+      .replace(/^\[|\]$/g, "");
+
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host === "host.docker.internal" ||
+      host.endsWith(".local") ||
+      host.endsWith(".localhost") ||
+      host.endsWith(".home") ||
+      host.endsWith(".lan") ||
+      host.endsWith(".internal")
+    ) {
+      return true;
+    }
+
+    const pieces = host.split(".");
+    if (pieces.length !== 4) {
+      return false;
+    }
+
+    const numbers = pieces.map((piece) => Number(piece));
+    if (
+      numbers.some(
+        (number) => !Number.isInteger(number) || number < 0 || number > 255
+      )
+    ) {
+      return false;
+    }
+
+    const first = numbers[0];
+    const second = numbers[1];
+    if (first === 10) {
+      return true;
+    }
+    if (first === 192 && second === 168) {
+      return true;
+    }
+    if (first === 172 && second >= 16 && second <= 31) {
+      return true;
+    }
+    return false;
+  }
+
   const HOSTNAME = window.location.hostname;
   const CURRENT_PLATFORM = (() => {
     if (CHATGPT_HOSTNAMES.some((host) => HOSTNAME.includes(host))) {
@@ -381,6 +455,9 @@
     }
     if (GROK_HOSTNAMES.some((host) => HOSTNAME.includes(host))) {
       return GROK;
+    }
+    if (hostLooksLikeLocalOpenWebUI(HOSTNAME)) {
+      return OPEN_WEBUI;
     }
     return "unknown";
   })();
@@ -1410,6 +1487,15 @@
       }
 
       if (!messages.length) return null;
+      // A partial flag on a turn the chat already left is a saved cutoff,
+      // not a reply that is still streaming. Only the last turn can be.
+      for (let index = 0; index < messages.length - 1; index++) {
+        const earlierMessage = messages[index];
+        if (!earlierMessage.partial) continue;
+        earlierMessage.partial = false;
+      }
+      const lastMessage = messages[messages.length - 1];
+      const tailStillGenerating = !!(lastMessage && lastMessage.partial);
       const chatTitle = String(rawTitle || document.title || DEFAULT_CHAT_TITLE)
         .replace(/\s*[|–-]\s*Shared Grok Conversation\s*$/i, "")
         .replace(/\s-\sGrok$/i, "")
@@ -1418,7 +1504,7 @@
       const chat = {
         _raw_title: chatTitle,
         _source: "api",
-        _incomplete: messages.some((msg) => msg.partial),
+        _incomplete: tailStillGenerating,
         title: parsed.title,
         tags: parsed.tags,
         author: GROK,
@@ -2103,6 +2189,635 @@
         return await run;
       } finally {
         if (this._grokLoadPromise === run) this._grokLoadPromise = null;
+      }
+    },
+
+    // Open WebUI already stores the whole thread. Download → Export chat (.json)
+    // is GET /api/v1/chats/{id} with the page token. Read that, then write the
+    // same Markdown or JSON as the other platforms. The current branch is the
+    // one on screen (history.currentId walked through parentId).
+    _openWebUIChat: null,
+    _openWebUIChatKey: null,
+    _openWebUICacheAt: 0,
+    _openWebUILoadPromise: null,
+    _openWebUILoadKey: null,
+    _openWebUIRefreshTimer: null,
+    _openWebUIConfirmed: false,
+
+    openWebUILocationKey() {
+      return `${location.pathname}${location.search}`;
+    },
+
+    openWebUIChatId() {
+      const match = String(location.pathname || "").match(/\/c\/([^/?#]+)/);
+      if (!match) {
+        return "";
+      }
+
+      try {
+        return decodeURIComponent(match[1]);
+      } catch (error) {
+        return match[1];
+      }
+    },
+
+    openWebUIToken() {
+      let stored = "";
+      try {
+        if (typeof unsafeWindow !== "undefined" && unsafeWindow.localStorage) {
+          stored = unsafeWindow.localStorage.getItem("token") || "";
+        }
+      } catch (error) {
+        stored = "";
+      }
+
+      if (!stored) {
+        try {
+          stored = localStorage.getItem("token") || "";
+        } catch (error) {
+          stored = "";
+        }
+      }
+
+      stored = String(stored || "").trim();
+      if (
+        stored.length >= 2 &&
+        stored.charAt(0) === '"' &&
+        stored.charAt(stored.length - 1) === '"'
+      ) {
+        try {
+          const parsed = JSON.parse(stored);
+          if (typeof parsed === "string") {
+            stored = parsed.trim();
+          }
+        } catch (error) {
+          stored = stored.slice(1, -1).trim();
+        }
+      }
+
+      if (/^bearer\s+/i.test(stored)) {
+        stored = stored.replace(/^bearer\s+/i, "").trim();
+      }
+      return stored;
+    },
+
+    openWebUIAbsoluteUrl(url) {
+      if (typeof url !== "string") {
+        return "";
+      }
+
+      const trimmed = url.trim();
+      if (!trimmed) {
+        return "";
+      }
+
+      if (/^https?:\/\//i.test(trimmed) || trimmed.indexOf("data:") === 0) {
+        return trimmed;
+      }
+
+      if (trimmed.charAt(0) === "/") {
+        return `${location.origin}${trimmed}`;
+      }
+
+      return "";
+    },
+
+    async openWebUIRequestJson(path) {
+      const absolute = new URL(path, location.origin).href;
+      const headers = { Accept: "application/json" };
+      const token = this.openWebUIToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
+      const parseBody = (ok, text) => {
+        if (!ok) {
+          return null;
+        }
+        try {
+          return JSON.parse(text);
+        } catch (error) {
+          return null;
+        }
+      };
+
+      const viaFetch = () => {
+        return fetch(absolute, {
+          method: "GET",
+          credentials: "include",
+          headers,
+        }).then(async (response) => {
+          const text = await response.text();
+          return parseBody(response.ok, text);
+        });
+      };
+
+      if (typeof GM_xmlhttpRequest !== "function") {
+        try {
+          return await viaFetch();
+        } catch (error) {
+          return null;
+        }
+      }
+
+      return new Promise((resolve) => {
+        GM_xmlhttpRequest({
+          method: "GET",
+          url: absolute,
+          headers,
+          anonymous: false,
+          timeout: 20000,
+          onload: (response) => {
+            const ok = response.status >= 200 && response.status < 300;
+            resolve(parseBody(ok, response.responseText || ""));
+          },
+          onerror: () => {
+            viaFetch().then(resolve, () => resolve(null));
+          },
+          ontimeout: () => {
+            resolve(null);
+          },
+        });
+      });
+    },
+
+    openWebUIConfigLooksReal(config) {
+      if (!config || typeof config !== "object" || Array.isArray(config)) {
+        return false;
+      }
+
+      if (typeof config.version !== "string" || !config.version.trim()) {
+        return false;
+      }
+
+      if (config.features && typeof config.features === "object") {
+        return true;
+      }
+
+      if (typeof config.name === "string" && /webui/i.test(config.name)) {
+        return true;
+      }
+
+      return false;
+    },
+
+    async confirmOpenWebUI() {
+      const config = await this.openWebUIRequestJson("/api/config");
+      return this.openWebUIConfigLooksReal(config);
+    },
+
+    openWebUIOutputText(output) {
+      if (!Array.isArray(output)) {
+        return "";
+      }
+
+      const messageTexts = [];
+      for (const item of output) {
+        if (!item || item.type !== "message" || !Array.isArray(item.content)) {
+          continue;
+        }
+
+        let messageText = "";
+        for (const part of item.content) {
+          if (!part || part.text === undefined || part.text === null) {
+            continue;
+          }
+
+          if (typeof part.text === "string") {
+            messageText += part.text;
+          } else {
+            messageText += String(part.text);
+          }
+        }
+
+        if (messageText.trim()) {
+          messageTexts.push(messageText);
+        }
+      }
+
+      return messageTexts.join("\n").trim();
+    },
+
+    openWebUIContentText(content) {
+      if (typeof content === "string") {
+        return content.trim();
+      }
+
+      if (Array.isArray(content)) {
+        const pieces = [];
+        for (const part of content) {
+          if (typeof part === "string") {
+            if (part.trim()) {
+              pieces.push(part);
+            }
+          } else if (part && typeof part.text === "string" && part.text.trim()) {
+            pieces.push(part.text);
+          } else if (part && part.type === "image_url") {
+            const imageUrl = part.image_url;
+            const rawUrl = typeof imageUrl === "string" ? imageUrl : imageUrl && imageUrl.url;
+            const absolute = this.openWebUIAbsoluteUrl(rawUrl);
+            if (absolute) {
+              pieces.push(`![](${absolute})`);
+            }
+          }
+        }
+        return pieces.join("\n").trim();
+      }
+
+      if (content && typeof content.text === "string") {
+        return content.text.trim();
+      }
+
+      return "";
+    },
+
+    openWebUIMessageText(message) {
+      const outputText = this.openWebUIOutputText(message && message.output);
+      const contentText = this.openWebUIContentText(message && message.content);
+      let text = outputText || contentText;
+
+      const attachmentNames = [];
+      const seenNames = new Set();
+      const imageLines = [];
+      const files = []
+        .concat((message && message.files) || [])
+        .concat((message && message.fileAttachments) || []);
+
+      for (const file of files) {
+        if (!file) {
+          continue;
+        }
+
+        let name = "";
+        let url = "";
+        let fileType = "";
+
+        if (typeof file === "string") {
+          name = file;
+        } else {
+          const nested = file.file && typeof file.file === "object" ? file.file : null;
+          name =
+            file.name ||
+            file.filename ||
+            (nested && (nested.filename || nested.name)) ||
+            "";
+          url = file.url || (nested && nested.url) || "";
+          fileType = String(file.type || (nested && nested.type) || "");
+        }
+
+        const absolute = this.openWebUIAbsoluteUrl(url);
+        if (
+          fileType === "image" &&
+          absolute &&
+          text.indexOf(absolute) === -1
+        ) {
+          imageLines.push(`![](${absolute})`);
+        }
+
+        if (name && !seenNames.has(name)) {
+          seenNames.add(name);
+          attachmentNames.push(String(name));
+        }
+      }
+
+      if (imageLines.length) {
+        text = `${text}\n\n${imageLines.join("\n")}`.trim();
+      }
+
+      const missingNames = attachmentNames.filter((name) => text.indexOf(name) === -1);
+      if (missingNames.length) {
+        text +=
+          "\n\n**Attachments**\n\n" +
+          missingNames.map((name) => `- ${name}`).join("\n");
+      }
+
+      const sourceLines = [];
+      const seenSources = new Set();
+      const groups = []
+        .concat((message && message.sources) || [])
+        .concat((message && message.citations) || []);
+
+      for (const group of groups) {
+        if (!group || typeof group !== "object") {
+          continue;
+        }
+
+        const metadataList = Array.isArray(group.metadata)
+          ? group.metadata
+          : group.metadata
+            ? [group.metadata]
+            : [group];
+
+        for (const metadata of metadataList) {
+          if (!metadata || typeof metadata !== "object") {
+            continue;
+          }
+
+          const rawUrl = metadata.source || metadata.url || metadata.link || "";
+          const title =
+            metadata.name ||
+            metadata.title ||
+            (group.source && group.source.name) ||
+            rawUrl;
+          const absolute = this.openWebUIAbsoluteUrl(
+            typeof rawUrl === "string" ? rawUrl : ""
+          );
+          const label = String(title || absolute || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          const key = absolute || label;
+          if (!key || seenSources.has(key)) {
+            continue;
+          }
+          seenSources.add(key);
+
+          if (/^https?:\/\//i.test(absolute)) {
+            sourceLines.push(`- [${label || absolute}](${absolute})`);
+          } else if (label && text.indexOf(label) === -1) {
+            sourceLines.push(`- ${label}`);
+          }
+        }
+      }
+
+      if (sourceLines.length) {
+        text += `\n\n**Sources**\n\n${sourceLines.join("\n")}`;
+      }
+
+      return String(text || "").trim();
+    },
+
+    openWebUIAuthor(role) {
+      const name = String(role || "").toLowerCase();
+
+      if (name === "user" || name === "human") {
+        return "user";
+      }
+
+      if (name === "assistant" || name === "model") {
+        return "ai";
+      }
+
+      return "";
+    },
+
+    openWebUITimestamp(value) {
+      const number = typeof value === "number" ? value : Number(value);
+      if (!Number.isFinite(number) || number <= 0) {
+        return Date.now();
+      }
+
+      // Open WebUI stores unix seconds. A millisecond value is already large.
+      if (number < 100000000000) {
+        return number * 1000;
+      }
+
+      return number;
+    },
+
+    openWebUIChatBody(record) {
+      if (!record || typeof record !== "object" || Array.isArray(record)) {
+        return null;
+      }
+
+      let chat = record.chat;
+      if (typeof chat === "string") {
+        try {
+          chat = JSON.parse(chat);
+        } catch (error) {
+          chat = null;
+        }
+      }
+
+      if (chat && typeof chat === "object" && !Array.isArray(chat)) {
+        return chat;
+      }
+
+      if (record.history && typeof record.history === "object") {
+        return record;
+      }
+
+      return null;
+    },
+
+    openWebUICurrentBranch(chatBody) {
+      const history =
+        chatBody && chatBody.history && typeof chatBody.history === "object"
+          ? chatBody.history
+          : null;
+      const messagesById =
+        history &&
+        history.messages &&
+        typeof history.messages === "object" &&
+        !Array.isArray(history.messages)
+          ? history.messages
+          : null;
+
+      if (messagesById) {
+        const currentId = history.currentId || chatBody.currentId || "";
+        if (currentId && messagesById[currentId]) {
+          const chain = [];
+          const seen = new Set();
+          let messageId = currentId;
+
+          while (messageId && !seen.has(messageId)) {
+            const message = messagesById[messageId];
+            if (!message) {
+              break;
+            }
+            seen.add(messageId);
+            chain.push(message);
+            messageId = message.parentId || "";
+          }
+
+          chain.reverse();
+          if (chain.length) {
+            return chain;
+          }
+        }
+      }
+
+      if (chatBody && Array.isArray(chatBody.messages)) {
+        return chatBody.messages;
+      }
+
+      return [];
+    },
+
+    openWebUIChatFromRecord(record) {
+      const row = Array.isArray(record) ? record[0] : record;
+      const chatBody = this.openWebUIChatBody(row);
+      if (!chatBody) {
+        return null;
+      }
+
+      const branch = this.openWebUICurrentBranch(chatBody);
+      const messages = [];
+      let pairIndex = 1;
+      let stillGenerating = false;
+
+      for (const message of branch) {
+        if (!message || typeof message !== "object") {
+          continue;
+        }
+
+        const author = this.openWebUIAuthor(message.role);
+        if (!author) {
+          continue;
+        }
+
+        const body = this.openWebUIMessageText(message);
+        if (!body) {
+          continue;
+        }
+
+        if (author === "ai" && message.done === false) {
+          stillGenerating = true;
+        }
+
+        const responseId = message.id ? String(message.id) : "";
+        messages.push({
+          id: `${author}-${pairIndex}-${responseId || messages.length}`,
+          responseId,
+          author,
+          contentHtml: null,
+          contentMarkdown: body,
+          contentText: body,
+          timestamp: new Date(this.openWebUITimestamp(message.timestamp)),
+          originalIndex: pairIndex,
+        });
+
+        if (author === "ai") {
+          pairIndex += 1;
+        }
+      }
+
+      if (!messages.length) {
+        return null;
+      }
+
+      let rawTitle = "";
+      if (row && typeof row.title === "string" && row.title.trim()) {
+        rawTitle = row.title.trim();
+      } else if (typeof chatBody.title === "string" && chatBody.title.trim()) {
+        rawTitle = chatBody.title.trim();
+      } else {
+        rawTitle = (typeof document !== "undefined" && document.title) || DEFAULT_CHAT_TITLE;
+      }
+
+      const chatTitle =
+        rawTitle.replace(/\s*[|–-]\s*Open WebUI\s*$/i, "").trim() ||
+        DEFAULT_CHAT_TITLE;
+      const parsed = Utils.parseChatTitleAndTags(chatTitle);
+      const tags = parsed.tags.slice();
+      const meta = row && row.meta && typeof row.meta === "object" ? row.meta : {};
+      const metaTags = Array.isArray(meta.tags) ? meta.tags : [];
+
+      for (const tag of metaTags) {
+        let tagName = "";
+        if (typeof tag === "string") {
+          tagName = tag.trim();
+        } else if (tag && typeof tag.name === "string") {
+          tagName = tag.name.trim();
+        }
+
+        if (tagName && tags.indexOf(tagName) === -1) {
+          tags.push(tagName);
+        }
+      }
+
+      return {
+        _raw_title: chatTitle,
+        _source: "api",
+        _incomplete: stillGenerating,
+        title: parsed.title || DEFAULT_CHAT_TITLE,
+        tags,
+        author: OPEN_WEBUI,
+        messages,
+        messageCount: messages.filter((message) => message.author === "user").length,
+        exportedAt: new Date(),
+        exporterVersion: EXPORTER_VERSION,
+        threadUrl: Utils.getCleanUrl(),
+      };
+    },
+
+    extractOpenWebUIChatData() {
+      const key = this.openWebUILocationKey();
+      if (this._openWebUIChatKey !== key || !this._openWebUIChat) {
+        return null;
+      }
+      return this._openWebUIChat;
+    },
+
+    scheduleOpenWebUILoad() {
+      const key = this.openWebUILocationKey();
+      if (this._openWebUILoadPromise && this._openWebUILoadKey === key) {
+        return;
+      }
+      if (this._openWebUIRefreshTimer) {
+        return;
+      }
+
+      const age = Date.now() - (this._openWebUICacheAt || 0);
+      const sameChat =
+        this._openWebUIChatKey === key && this._openWebUIChat;
+      const wait = sameChat && age < 1500 ? 1500 - age : 0;
+
+      this._openWebUIRefreshTimer = setTimeout(() => {
+        this._openWebUIRefreshTimer = null;
+        this.ensureOpenWebUIChat();
+      }, wait);
+    },
+
+    async ensureOpenWebUIChat(options) {
+      const force = !!(options && options.force);
+      const key = this.openWebUILocationKey();
+      if (
+        !force &&
+        this._openWebUIChat &&
+        this._openWebUIChatKey === key &&
+        Date.now() - this._openWebUICacheAt < 1500
+      ) {
+        return this._openWebUIChat;
+      }
+      if (this._openWebUILoadPromise && this._openWebUILoadKey === key) {
+        return this._openWebUILoadPromise;
+      }
+
+      const run = (async () => {
+        const chatId = this.openWebUIChatId();
+        if (!chatId) {
+          return null;
+        }
+
+        const record = await this.openWebUIRequestJson(
+          `/api/v1/chats/${encodeURIComponent(chatId)}`
+        );
+        const data = record ? this.openWebUIChatFromRecord(record) : null;
+        if (!data || !data.messages.length) {
+          return null;
+        }
+
+        const previous =
+          this._openWebUIChatKey === key ? this._openWebUIChat : null;
+        const changed =
+          !previous || !ChatExporter.sameMessageBodies(previous, data);
+        this._openWebUIChat = data;
+        this._openWebUIChatKey = key;
+        this._openWebUICacheAt = Date.now();
+        if (changed) {
+          UIManager.generateOutlineContent();
+        }
+        return data;
+      })();
+
+      this._openWebUILoadKey = key;
+      this._openWebUILoadPromise = run;
+      try {
+        return await run;
+      } finally {
+        if (this._openWebUILoadPromise === run) {
+          this._openWebUILoadPromise = null;
+        }
       }
     },
 
@@ -2810,6 +3525,47 @@
         }
       }
 
+      if (CURRENT_PLATFORM === OPEN_WEBUI) {
+        const buttons = [
+          document.getElementById("export-markdown-btn"),
+          document.getElementById("export-json-btn"),
+        ].filter(Boolean);
+        const previousLabels = buttons.map((button) => button.textContent);
+        buttons.forEach((button) => {
+          button.disabled = true;
+        });
+        if (buttons[0]) buttons[0].textContent = "Loading…";
+        let loaded = null;
+        try {
+          loaded = await ChatExporter.ensureOpenWebUIChat({ force: true });
+        } catch (error) {
+          console.error("Could not load the Open WebUI chat.", error);
+        } finally {
+          buttons.forEach((button, index) => {
+            button.disabled = false;
+            button.textContent = previousLabels[index];
+          });
+        }
+        if (!loaded || !loaded.messages || !loaded.messages.length) {
+          if (!ChatExporter.openWebUIChatId()) {
+            alert(
+              "Open WebUI has not saved this chat yet, so there is no JSON download to read. Leave temporary chat off, send the message, and export again once the address contains /c/."
+            );
+          } else {
+            alert(
+              "Open WebUI did not return this chat. The exporter reads the same JSON as Download → Export chat (.json). Sign in if you are not, then export again."
+            );
+          }
+          return;
+        }
+        ChatExporter._currentChatData = loaded;
+        if (loaded._incomplete) {
+          alert(
+            "A reply was still generating. The file has what is saved so far. Export again after that reply finishes if you need it whole."
+          );
+        }
+      }
+
       // Use the _currentChatData that matches the outline's IDs
       const rawChatData = ChatExporter._currentChatData;
       let turndownServiceInstance = null;
@@ -3189,6 +3945,10 @@
           freshChatData = ChatExporter.extractGrokChatData(document);
           ChatExporter.scheduleGrokFullLoad();
           break;
+        case OPEN_WEBUI:
+          freshChatData = ChatExporter.extractOpenWebUIChatData();
+          ChatExporter.scheduleOpenWebUILoad();
+          break;
         default:
           outlineContainer.style.display = "none"; // Hide if not supported
           return;
@@ -3203,7 +3963,7 @@
         freshChatData._raw_title !== ChatExporter._currentChatData._raw_title ||
         freshChatData.messages.length !==
           ChatExporter._currentChatData.messages.length ||
-        (CURRENT_PLATFORM === GROK &&
+        ((CURRENT_PLATFORM === GROK || CURRENT_PLATFORM === OPEN_WEBUI) &&
           !ChatExporter.sameMessageBodies(
             freshChatData,
             ChatExporter._currentChatData
@@ -4052,6 +4812,21 @@
      * Initializes the UI components by adding controls and setting up the observer.
      */
     init() {
+      if (CURRENT_PLATFORM === OPEN_WEBUI && !ChatExporter._openWebUIConfirmed) {
+        ChatExporter.confirmOpenWebUI()
+          .then((isOpenWebUI) => {
+            if (!isOpenWebUI) {
+              return;
+            }
+            ChatExporter._openWebUIConfirmed = true;
+            UIManager.init();
+          })
+          .catch((error) => {
+            console.error("Open WebUI was not detected.", error);
+          });
+        return;
+      }
+
       UIManager.setupShortcuts();
 
       // New: Read collapsed state from localStorage on init
@@ -4116,6 +4891,25 @@
 
       if (CURRENT_PLATFORM === GROK) {
         ChatExporter.watchGrokMatches();
+      }
+
+      if (CURRENT_PLATFORM === OPEN_WEBUI) {
+        let lastOpenWebUIKey = ChatExporter.openWebUILocationKey();
+        setInterval(() => {
+          const nextKey = ChatExporter.openWebUILocationKey();
+          if (nextKey === lastOpenWebUIKey) {
+            return;
+          }
+          lastOpenWebUIKey = nextKey;
+          ChatExporter._openWebUIChat = null;
+          ChatExporter._openWebUIChatKey = null;
+          ChatExporter._openWebUICacheAt = 0;
+          if (ChatExporter._openWebUIRefreshTimer) {
+            clearTimeout(ChatExporter._openWebUIRefreshTimer);
+            ChatExporter._openWebUIRefreshTimer = null;
+          }
+          ChatExporter.ensureOpenWebUIChat({ force: true });
+        }, 1000);
       }
 
       // To have a uniform look regardless if light or dark theme is used
