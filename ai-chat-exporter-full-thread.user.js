@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.10
-// @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, or Open WebUI chat into Markdown or JSON. Open WebUI reads the same saved chat JSON as Download → Export chat (.json). No scrolling.
+// @version      3.3.11
+// @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, or Open WebUI chat into Markdown or JSON. Open WebUI reads the same saved chat JSON as Download → Export chat (.json). Kimi shares use GetChatShare. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
 // @license      MIT License
@@ -12,6 +12,10 @@
 // @match        https://www.copilot.com/*
 // @match        https://gemini.google.com/*
 // @match        https://grok.com/*
+// @match        https://www.kimi.ai/*
+// @match        https://kimi.ai/*
+// @connect      www.kimi.ai
+// @connect      kimi.ai
 // Open WebUI is self-hosted. The matches below cover localhost, loopback,
 // homelab names, and private LAN addresses. For any other host, add a match
 // line for that site in this header.
@@ -50,7 +54,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.10";
+  const EXPORTER_VERSION = "3.3.11";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -385,6 +389,9 @@
 
   const GROK = "grok";
   const GROK_HOSTNAMES = ["grok.com"];
+
+  const KIMI = "kimi";
+  const KIMI_HOSTNAMES = ["kimi.ai"];
   const GROK_MESSAGE_SELECTOR = "div[id^='response-']";
   const GROK_CONTENT_SELECTOR = ".response-content-markdown";
   const GROK_USER_INDICATOR = ".items-end";
@@ -455,6 +462,9 @@
     }
     if (GROK_HOSTNAMES.some((host) => HOSTNAME.includes(host))) {
       return GROK;
+    }
+    if (KIMI_HOSTNAMES.some((host) => HOSTNAME === host || HOSTNAME.endsWith("." + host))) {
+      return KIMI;
     }
     if (hostLooksLikeLocalOpenWebUI(HOSTNAME)) {
       return OPEN_WEBUI;
@@ -1091,6 +1101,150 @@
         exporterVersion: EXPORTER_VERSION,
         threadUrl: Utils.getCleanUrl(),
       };
+    },
+
+
+    parseKimiShareId() {
+      const path = location.pathname || "";
+      const match = path.match(/\/share\/([^/?#]+)/);
+      if (!match) return "";
+      return decodeURIComponent(match[1]);
+    },
+
+    async fetchKimiShare(shareId) {
+      const response = await fetch(
+        "https://www.kimi.ai/apiv2/kimi.gateway.chat.v1.ChatService/GetChatShare",
+        {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "content-type": "application/json",
+            "connect-protocol-version": "1",
+            "x-msh-platform": "web",
+            "x-language": "en-US",
+          },
+          body: JSON.stringify({ share_id: shareId }),
+        }
+      );
+      if (!response.ok) return null;
+      try {
+        return await response.json();
+      } catch {
+        return null;
+      }
+    },
+
+    kimiBlockText(block) {
+      if (!block) return "";
+      if (block.text && typeof block.text.content === "string") {
+        return block.text.content.trim();
+      }
+      const fileName = block.file && block.file.meta && block.file.meta.name;
+      if (fileName) return String(fileName).trim();
+      return "";
+    },
+
+    buildKimiChatFromShare(payload) {
+      const share = payload && payload.share;
+      if (!share || !Array.isArray(share.messages)) return null;
+
+      const messages = [];
+      let chatIndex = 1;
+      for (const sourceMessage of share.messages) {
+        const role = String(sourceMessage.role || "").toLowerCase();
+        let author = "";
+        if (role === "user") {
+          author = "user";
+        } else if (role === "assistant") {
+          author = "ai";
+        }
+        if (!author) continue;
+
+        const parts = [];
+        const seenParts = new Set();
+        for (const block of sourceMessage.blocks || []) {
+          const part = this.kimiBlockText(block);
+          if (!part || seenParts.has(part)) continue;
+          seenParts.add(part);
+          parts.push(part);
+        }
+        const body = parts.join("\n\n").trim();
+        if (!body) continue;
+
+        messages.push({
+          id: `${author}-${chatIndex}-${sourceMessage.id || messages.length}`,
+          responseId: sourceMessage.id || "",
+          author,
+          contentHtml: null,
+          contentMarkdown: body,
+          contentText: body,
+          parentResponseId: sourceMessage.parentId || "",
+          timestamp: sourceMessage.createTime
+            ? new Date(sourceMessage.createTime)
+            : new Date(),
+          originalIndex: chatIndex,
+        });
+        if (author === "ai") chatIndex++;
+      }
+
+      if (!messages.length) return null;
+      const chatTitle = String(
+        (share.chat && share.chat.name) || document.title || DEFAULT_CHAT_TITLE
+      ).trim();
+      const parsed = Utils.parseChatTitleAndTags(chatTitle || DEFAULT_CHAT_TITLE);
+      return {
+        _raw_title: chatTitle,
+        _source: "api",
+        title: parsed.title,
+        tags: parsed.tags,
+        author: KIMI,
+        messages,
+        messageCount: messages.filter((message) => message.author === "user").length,
+        exportedAt: new Date(),
+        exporterVersion: EXPORTER_VERSION,
+        threadUrl: Utils.getCleanUrl(),
+      };
+    },
+
+    extractKimiChatData() {
+      const key = location.pathname || "";
+      if (
+        this._kimiFullChat &&
+        this._kimiFullChatKey === key &&
+        this._kimiFullChat.messages &&
+        this._kimiFullChat.messages.length
+      ) {
+        return this._kimiFullChat;
+      }
+      return null;
+    },
+
+    _kimiFullChat: null,
+    _kimiFullChatKey: null,
+    _kimiLoadPromise: null,
+
+    scheduleKimiLoad() {
+      if (CURRENT_PLATFORM !== KIMI) return;
+      const key = location.pathname || "";
+      if (this._kimiFullChat && this._kimiFullChatKey === key) return;
+      if (this._kimiLoadPromise) return;
+      this._kimiLoadPromise = this.ensureKimiChat().finally(() => {
+        this._kimiLoadPromise = null;
+      });
+    },
+
+    async ensureKimiChat() {
+      const shareId = this.parseKimiShareId();
+      if (!shareId) return null;
+      const payload = await this.fetchKimiShare(shareId);
+      const chat = this.buildKimiChatFromShare(payload);
+      if (!chat) return null;
+      const changed = !this.sameMessageBodies(this._kimiFullChat, chat);
+      this._kimiFullChat = chat;
+      this._kimiFullChatKey = location.pathname || "";
+      this._currentChatData = chat;
+      if (changed) UIManager.generateOutlineContent();
+      return chat;
     },
 
     /**
@@ -3568,6 +3722,35 @@
         }
       }
 
+      if (CURRENT_PLATFORM === KIMI) {
+        const buttons = [
+          document.getElementById("export-markdown-btn"),
+          document.getElementById("export-json-btn"),
+        ].filter(Boolean);
+        const previousLabels = buttons.map((button) => button.textContent);
+        buttons.forEach((button) => {
+          button.disabled = true;
+        });
+        if (buttons[0]) buttons[0].textContent = "Loading…";
+        let loaded = null;
+        try {
+          loaded = await ChatExporter.ensureKimiChat();
+        } catch (error) {
+          console.error("Could not load the Kimi share.", error);
+        } finally {
+          buttons.forEach((button, index) => {
+            button.disabled = false;
+            button.textContent = previousLabels[index];
+          });
+        }
+        if (!loaded || !loaded.messages || !loaded.messages.length) {
+          alert(
+            "Kimi did not return this shared chat. The exporter reads GetChatShare for /share/ pages."
+          );
+          return;
+        }
+      }
+
       if (CURRENT_PLATFORM === OPEN_WEBUI) {
         const buttons = [
           document.getElementById("export-markdown-btn"),
@@ -3673,6 +3856,16 @@
         });
       }
       // --- End Refresh ---
+
+      // The outline has not painted yet. Keep every loaded turn.
+      const outlineHasQuestions = document.querySelector(
+        `#${OUTLINE_CONTAINER_ID} .outline-item-checkbox`
+      );
+      if (!outlineHasQuestions && ChatExporter._selectedMessageIds.size === 0) {
+        rawChatData.messages.forEach((msg) => {
+          ChatExporter._selectedMessageIds.add(msg.id);
+        });
+      }
 
       // --- Filter messages based on selection ---
       const filteredMessages = rawChatData.messages.filter((msg) =>
@@ -3988,6 +4181,10 @@
           freshChatData = ChatExporter.extractGrokChatData(document);
           ChatExporter.scheduleGrokFullLoad();
           break;
+        case KIMI:
+          freshChatData = ChatExporter.extractKimiChatData();
+          ChatExporter.scheduleKimiLoad();
+          break;
         case OPEN_WEBUI:
           freshChatData = ChatExporter.extractOpenWebUIChatData();
           ChatExporter.scheduleOpenWebUILoad();
@@ -4006,7 +4203,9 @@
         freshChatData._raw_title !== ChatExporter._currentChatData._raw_title ||
         freshChatData.messages.length !==
           ChatExporter._currentChatData.messages.length ||
-        ((CURRENT_PLATFORM === GROK || CURRENT_PLATFORM === OPEN_WEBUI) &&
+        ((CURRENT_PLATFORM === GROK ||
+          CURRENT_PLATFORM === OPEN_WEBUI ||
+          CURRENT_PLATFORM === KIMI) &&
           !ChatExporter.sameMessageBodies(
             freshChatData,
             ChatExporter._currentChatData
