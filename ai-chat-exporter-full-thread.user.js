@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.13
+// @version      3.3.14
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page and the network calls. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -139,7 +139,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.13";
+  const EXPORTER_VERSION = "3.3.14";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1202,6 +1202,25 @@
       return { kind: "chat", id: chatId };
     },
 
+    kimiRequestHeaders() {
+      const headers = {
+        "content-type": "application/json",
+        "connect-protocol-version": "1",
+        "x-msh-platform": "web",
+        "x-language": "en-US",
+      };
+      let accessToken = "";
+      try {
+        accessToken = localStorage.getItem("access_token") || "";
+      } catch {
+        accessToken = "";
+      }
+      if (accessToken) {
+        headers.Authorization = "Bearer " + accessToken;
+      }
+      return headers;
+    },
+
     async kimiPost(method, body) {
       const pageWindow = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
       const pageFetch = pageWindow.fetch.bind(pageWindow);
@@ -1213,12 +1232,7 @@
           {
             method: "POST",
             credentials: "include",
-            headers: {
-              "content-type": "application/json",
-              "connect-protocol-version": "1",
-              "x-msh-platform": "web",
-              "x-language": "en-US",
-            },
+            headers: this.kimiRequestHeaders(),
             body: JSON.stringify(body),
           }
         );
