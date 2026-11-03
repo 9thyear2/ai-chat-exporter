@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.12
-// @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, or Open WebUI chat into Markdown or JSON. Open WebUI reads the same saved chat JSON as Download → Export chat (.json). Kimi shares use GetChatShare. No scrolling.
+// @version      3.3.13
+// @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page and the network calls. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
 // @license      MIT License
@@ -43,8 +43,10 @@
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      grok.com
 // @connect      *
+// @run-at       document-start
 // @noframes
 // Update URLs intentionally omitted so Tampermonkey does not replace this
 // full-thread build with the Greasy Fork 3.1.0 release.
@@ -53,8 +55,91 @@
 (function () {
   "use strict";
 
+  const installPageNetworkLog = () => {
+    if (window.__exporterNetInstalled) return;
+    window.__exporterNetInstalled = true;
+    const hook = document.createElement("script");
+    hook.textContent = `(function () {
+      if (window.__exporterNet) return;
+      var records = [];
+      window.__exporterNet = records;
+      var maxBody = 1500000;
+      var clip = function (value) {
+        var text = typeof value === "string" ? value : "";
+        if (text.length <= maxBody) return text;
+        return text.slice(0, maxBody) + "\\n…[truncated]";
+      };
+      var originalFetch = window.fetch;
+      if (typeof originalFetch === "function") {
+        window.fetch = function (input, init) {
+          var started = Date.now();
+          var url = typeof input === "string" ? input : (input && input.url) || "";
+          var method = (init && init.method) || (input && input.method) || "GET";
+          var requestBody = "";
+          if (init && typeof init.body === "string") requestBody = clip(init.body);
+          var entry = { kind: "fetch", url: String(url), method: String(method), started: started, requestBody: requestBody };
+          records.push(entry);
+          return originalFetch.apply(this, arguments).then(function (response) {
+            entry.status = response.status;
+            entry.ok = response.ok;
+            response.clone().text().then(function (text) {
+              entry.responseBody = clip(text);
+              entry.ms = Date.now() - started;
+            }).catch(function (error) {
+              entry.responseError = String(error);
+            });
+            return response;
+          }, function (error) {
+            entry.error = String(error);
+            throw error;
+          });
+        };
+      }
+      var OriginalXHR = window.XMLHttpRequest;
+      if (typeof OriginalXHR === "function") {
+        var Wrapped = function () {
+          var xhr = new OriginalXHR();
+          var method = "";
+          var url = "";
+          var open = xhr.open;
+          xhr.open = function (nextMethod, nextUrl) {
+            method = nextMethod;
+            url = nextUrl;
+            return open.apply(xhr, arguments);
+          };
+          var send = xhr.send;
+          xhr.send = function (body) {
+            var entry = {
+              kind: "xhr",
+              method: String(method || ""),
+              url: String(url || ""),
+              started: Date.now(),
+              requestBody: typeof body === "string" ? clip(body) : ""
+            };
+            records.push(entry);
+            xhr.addEventListener("loadend", function () {
+              entry.status = xhr.status;
+              entry.responseBody = clip(typeof xhr.responseText === "string" ? xhr.responseText : "");
+              entry.ms = Date.now() - entry.started;
+            });
+            return send.apply(xhr, arguments);
+          };
+          return xhr;
+        };
+        Wrapped.prototype = OriginalXHR.prototype;
+        window.XMLHttpRequest = Wrapped;
+      }
+    })();`;
+    const parent = document.documentElement || document.head || document.body;
+    if (!parent) return;
+    parent.appendChild(hook);
+    hook.remove();
+  };
+  installPageNetworkLog();
+  document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
+
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.12";
+  const EXPORTER_VERSION = "3.3.13";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1118,23 +1203,38 @@
     },
 
     async kimiPost(method, body) {
-      const response = await fetch(
-        "https://www.kimi.ai/apiv2/kimi.gateway.chat.v1.ChatService/" + method,
-        {
-          method: "POST",
-          credentials: "include",
-          headers: {
-            "content-type": "application/json",
-            "connect-protocol-version": "1",
-            "x-msh-platform": "web",
-            "x-language": "en-US",
-          },
-          body: JSON.stringify(body),
-        }
-      );
+      const pageWindow = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+      const pageFetch = pageWindow.fetch.bind(pageWindow);
+      let response = null;
+      let responseText = "";
+      try {
+        response = await pageFetch(
+          "https://www.kimi.ai/apiv2/kimi.gateway.chat.v1.ChatService/" + method,
+          {
+            method: "POST",
+            credentials: "include",
+            headers: {
+              "content-type": "application/json",
+              "connect-protocol-version": "1",
+              "x-msh-platform": "web",
+              "x-language": "en-US",
+            },
+            body: JSON.stringify(body),
+          }
+        );
+        responseText = await response.text();
+      } catch (error) {
+        this._kimiLastProbe = { method, error: String(error) };
+        return null;
+      }
+      this._kimiLastProbe = {
+        method,
+        status: response.status,
+        body: responseText.slice(0, 4000),
+      };
       if (!response.ok) return null;
       try {
-        return await response.json();
+        return JSON.parse(responseText);
       } catch {
         return null;
       }
@@ -1285,6 +1385,188 @@
       this._currentChatData = chat;
       if (changed) UIManager.generateOutlineContent();
       return chat;
+    },
+
+    pageNetworkRecords() {
+      const pageWindow = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+      const records = pageWindow.__exporterNet;
+      if (!Array.isArray(records)) return [];
+      return records;
+    },
+
+    crc32(bytes) {
+      let crc = 0xffffffff;
+      for (let index = 0; index < bytes.length; index++) {
+        crc = (crc >>> 8) ^ ChatExporter._crcTable[(crc ^ bytes[index]) & 0xff];
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    },
+
+    _crcTable: (() => {
+      const table = new Uint32Array(256);
+      for (let index = 0; index < 256; index++) {
+        let value = index;
+        for (let bit = 0; bit < 8; bit++) {
+          if (value & 1) {
+            value = (value >>> 1) ^ 0xedb88320;
+          } else {
+            value = value >>> 1;
+          }
+        }
+        table[index] = value >>> 0;
+      }
+      return table;
+    })(),
+
+    storeZip(files) {
+      const encoder = new TextEncoder();
+      const locals = [];
+      const centrals = [];
+      let offset = 0;
+      for (const file of files) {
+        const nameBytes = encoder.encode(file.name);
+        const dataBytes = encoder.encode(file.text);
+        const crc = this.crc32(dataBytes);
+        const local = new Uint8Array(30 + nameBytes.length + dataBytes.length);
+        const localView = new DataView(local.buffer);
+        localView.setUint32(0, 0x04034b50, true);
+        localView.setUint16(4, 20, true);
+        localView.setUint16(6, 0x0800, true);
+        localView.setUint16(8, 0, true);
+        localView.setUint16(10, 0, true);
+        localView.setUint16(12, 0, true);
+        localView.setUint32(14, crc, true);
+        localView.setUint32(18, dataBytes.length, true);
+        localView.setUint32(22, dataBytes.length, true);
+        localView.setUint16(26, nameBytes.length, true);
+        localView.setUint16(28, 0, true);
+        local.set(nameBytes, 30);
+        local.set(dataBytes, 30 + nameBytes.length);
+        locals.push(local);
+
+        const central = new Uint8Array(46 + nameBytes.length);
+        const centralView = new DataView(central.buffer);
+        centralView.setUint32(0, 0x02014b50, true);
+        centralView.setUint16(4, 20, true);
+        centralView.setUint16(6, 20, true);
+        centralView.setUint16(8, 0x0800, true);
+        centralView.setUint16(10, 0, true);
+        centralView.setUint16(12, 0, true);
+        centralView.setUint16(14, 0, true);
+        centralView.setUint32(16, crc, true);
+        centralView.setUint32(20, dataBytes.length, true);
+        centralView.setUint32(24, dataBytes.length, true);
+        centralView.setUint16(28, nameBytes.length, true);
+        centralView.setUint16(30, 0, true);
+        centralView.setUint16(32, 0, true);
+        centralView.setUint16(34, 0, true);
+        centralView.setUint16(36, 0, true);
+        centralView.setUint32(38, 0, true);
+        centralView.setUint32(42, offset, true);
+        central.set(nameBytes, 46);
+        centrals.push(central);
+        offset += local.length;
+      }
+
+      const centralSize = centrals.reduce((sum, part) => sum + part.length, 0);
+      const end = new Uint8Array(22);
+      const endView = new DataView(end.buffer);
+      endView.setUint32(0, 0x06054b50, true);
+      endView.setUint16(4, 0, true);
+      endView.setUint16(6, 0, true);
+      endView.setUint16(8, files.length, true);
+      endView.setUint16(10, files.length, true);
+      endView.setUint32(12, centralSize, true);
+      endView.setUint32(16, offset, true);
+      endView.setUint16(20, 0, true);
+
+      const parts = locals.concat(centrals, [end]);
+      const total = parts.reduce((sum, part) => sum + part.length, 0);
+      const zipBytes = new Uint8Array(total);
+      let cursor = 0;
+      for (const part of parts) {
+        zipBytes.set(part, cursor);
+        cursor += part.length;
+      }
+      return zipBytes;
+    },
+
+    async downloadDebugArchive() {
+      const button = document.getElementById("export-debug-btn");
+      if (button) {
+        button.disabled = true;
+        button.textContent = "Saving…";
+      }
+      try {
+        const deadline = Date.now() + 1500;
+        while (Date.now() < deadline) {
+          const pending = this.pageNetworkRecords().some(
+            (entry) => entry.status === undefined && !entry.error
+          );
+          if (!pending) break;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        const storage = {};
+        for (let index = 0; index < localStorage.length; index++) {
+          const key = localStorage.key(index);
+          storage[key] = localStorage.getItem(key);
+        }
+        const session = {};
+        for (let index = 0; index < sessionStorage.length; index++) {
+          const key = sessionStorage.key(index);
+          session[key] = sessionStorage.getItem(key);
+        }
+        const resources = performance.getEntriesByType("resource").map((entry) => ({
+          name: entry.name,
+          type: entry.initiatorType,
+          duration: entry.duration,
+          transferSize: entry.transferSize,
+        }));
+        const files = [
+          {
+            name: "meta.json",
+            text: JSON.stringify(
+              {
+                url: location.href,
+                title: document.title,
+                when: new Date().toISOString(),
+                userAgent: navigator.userAgent,
+                exporter: EXPORTER_VERSION,
+                platform: CURRENT_PLATFORM,
+                kimiProbe: this._kimiLastProbe || null,
+              },
+              null,
+              2
+            ),
+          },
+          { name: "page.html", text: document.documentElement.outerHTML },
+          { name: "page.txt", text: document.body ? document.body.innerText : "" },
+          {
+            name: "storage.json",
+            text: JSON.stringify({ localStorage: storage, sessionStorage: session, cookie: document.cookie }, null, 2),
+          },
+          { name: "network.json", text: JSON.stringify(this.pageNetworkRecords(), null, 2) },
+          { name: "resources.json", text: JSON.stringify(resources, null, 2) },
+        ];
+        const zipBytes = this.storeZip(files);
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const blob = new Blob([zipBytes], { type: "application/zip" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "chat-debug-" + stamp + ".zip";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+      } catch (error) {
+        alert("Debug zip failed: " + error);
+      } finally {
+        if (button) {
+          button.disabled = false;
+          button.textContent = "Debug";
+        }
+      }
     },
 
     /**
@@ -3785,7 +4067,7 @@
         }
         if (!loaded || !loaded.messages || !loaded.messages.length) {
           alert(
-            "Kimi did not return this chat. Stay logged in for your own chats. A public share still uses the share link."
+            "Kimi did not return this chat. Use Debug to save a zip of this page and the network calls, then send that zip back."
           );
           return;
         }
@@ -4163,6 +4445,17 @@
         }
       });
       container.appendChild(settingsButton);
+
+      const debugButton = document.createElement("button");
+      debugButton.id = "export-debug-btn";
+      debugButton.textContent = "Debug";
+      debugButton.title = "Save a zip of this page, storage, and the network calls made since the page loaded.";
+      Utils.applyStyles(debugButton, {
+        ...BUTTON_BASE_PROPS,
+        ...BUTTON_SPACING_PROPS,
+      });
+      debugButton.onclick = () => ChatExporter.downloadDebugArchive();
+      container.appendChild(debugButton);
 
       document.body.appendChild(container);
       if (CURRENT_PLATFORM === GROK && ChatExporter._grokFullChat) {
