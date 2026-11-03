@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.11
+// @version      3.3.12
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, or Open WebUI chat into Markdown or JSON. Open WebUI reads the same saved chat JSON as Download → Export chat (.json). Kimi shares use GetChatShare. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -54,7 +54,7 @@
   "use strict";
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.11";
+  const EXPORTER_VERSION = "3.3.12";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1104,16 +1104,22 @@
     },
 
 
-    parseKimiShareId() {
+    parseKimiTarget() {
       const path = location.pathname || "";
-      const match = path.match(/\/share\/([^/?#]+)/);
-      if (!match) return "";
-      return decodeURIComponent(match[1]);
+      const shareMatch = path.match(/\/share\/([^/?#]+)/);
+      if (shareMatch) {
+        return { kind: "share", id: decodeURIComponent(shareMatch[1]) };
+      }
+      const chatMatch = path.match(/\/chat\/([^/?#]+)/);
+      if (!chatMatch) return null;
+      const chatId = decodeURIComponent(chatMatch[1]);
+      if (!chatId || chatId === "history") return null;
+      return { kind: "chat", id: chatId };
     },
 
-    async fetchKimiShare(shareId) {
+    async kimiPost(method, body) {
       const response = await fetch(
-        "https://www.kimi.ai/apiv2/kimi.gateway.chat.v1.ChatService/GetChatShare",
+        "https://www.kimi.ai/apiv2/kimi.gateway.chat.v1.ChatService/" + method,
         {
           method: "POST",
           credentials: "include",
@@ -1123,7 +1129,7 @@
             "x-msh-platform": "web",
             "x-language": "en-US",
           },
-          body: JSON.stringify({ share_id: shareId }),
+          body: JSON.stringify(body),
         }
       );
       if (!response.ok) return null;
@@ -1132,6 +1138,30 @@
       } catch {
         return null;
       }
+    },
+
+    async fetchKimiShare(shareId) {
+      return this.kimiPost("GetChatShare", { share_id: shareId });
+    },
+
+    async fetchKimiOwnChat(chatId) {
+      const info = await this.kimiPost("GetChat", { chat_id: chatId });
+      const messages = [];
+      let pageToken = "";
+      for (let page = 0; page < 50; page++) {
+        const listed = await this.kimiPost("ListMessages", {
+          chat_id: chatId,
+          page_size: 100,
+          page_token: pageToken,
+        });
+        if (!listed || !Array.isArray(listed.messages)) break;
+        messages.push(...listed.messages);
+        pageToken = listed.nextPageToken || listed.next_page_token || "";
+        if (!pageToken) break;
+      }
+      if (!messages.length) return null;
+      const chatInfo = (info && info.chat) || { name: document.title };
+      return this.buildKimiChatFromMessages(chatInfo, messages);
     },
 
     kimiBlockText(block) {
@@ -1147,10 +1177,15 @@
     buildKimiChatFromShare(payload) {
       const share = payload && payload.share;
       if (!share || !Array.isArray(share.messages)) return null;
+      return this.buildKimiChatFromMessages(share.chat, share.messages);
+    },
+
+    buildKimiChatFromMessages(chatInfo, sourceMessages) {
+      if (!Array.isArray(sourceMessages)) return null;
 
       const messages = [];
       let chatIndex = 1;
-      for (const sourceMessage of share.messages) {
+      for (const sourceMessage of sourceMessages) {
         const role = String(sourceMessage.role || "").toLowerCase();
         let author = "";
         if (role === "user") {
@@ -1189,7 +1224,7 @@
 
       if (!messages.length) return null;
       const chatTitle = String(
-        (share.chat && share.chat.name) || document.title || DEFAULT_CHAT_TITLE
+        (chatInfo && chatInfo.name) || document.title || DEFAULT_CHAT_TITLE
       ).trim();
       const parsed = Utils.parseChatTitleAndTags(chatTitle || DEFAULT_CHAT_TITLE);
       return {
@@ -1234,10 +1269,15 @@
     },
 
     async ensureKimiChat() {
-      const shareId = this.parseKimiShareId();
-      if (!shareId) return null;
-      const payload = await this.fetchKimiShare(shareId);
-      const chat = this.buildKimiChatFromShare(payload);
+      const target = this.parseKimiTarget();
+      if (!target) return null;
+      let chat = null;
+      if (target.kind === "share") {
+        const payload = await this.fetchKimiShare(target.id);
+        chat = this.buildKimiChatFromShare(payload);
+      } else {
+        chat = await this.fetchKimiOwnChat(target.id);
+      }
       if (!chat) return null;
       const changed = !this.sameMessageBodies(this._kimiFullChat, chat);
       this._kimiFullChat = chat;
@@ -3745,7 +3785,7 @@
         }
         if (!loaded || !loaded.messages || !loaded.messages.length) {
           alert(
-            "Kimi did not return this shared chat. The exporter reads GetChatShare for /share/ pages."
+            "Kimi did not return this chat. Stay logged in for your own chats. A public share still uses the share link."
           );
           return;
         }
