@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.16
+// @version      3.3.17
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page and the network calls. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -139,7 +139,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.16";
+  const EXPORTER_VERSION = "3.3.17";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -4582,7 +4582,7 @@
         "flex-direction": "column",
         position: "fixed",
         width: "300px",
-        "min-height": collapsed ? "30px" : "160px",
+        "min-height": "0",
         "max-height": collapsed ? "30px" : "350px",
         height: "auto",
         overflow: collapsed ? "hidden" : "auto",
@@ -4672,10 +4672,12 @@
             ].contentText);
 
       if (!hasDataChanged) {
-        // If data hasn't changed, just ensure visibility based on message presence
-        outlineContainer.style.display =
-          freshChatData && freshChatData.messages.length > 0 ? "flex" : "none";
-        return; // No need to regenerate content
+        const outlineHasRows = outlineContainer.querySelector(".outline-item-checkbox");
+        if (outlineHasRows || !freshChatData || !freshChatData.messages.length) {
+          outlineContainer.style.display =
+            freshChatData && freshChatData.messages.length > 0 ? "flex" : "none";
+          return;
+        }
       }
 
       // Update stored chat data
