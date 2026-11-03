@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.14
+// @version      3.3.16
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page and the network calls. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -139,7 +139,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.14";
+  const EXPORTER_VERSION = "3.3.16";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1294,12 +1294,72 @@
       return this.buildKimiChatFromMessages(share.chat, share.messages);
     },
 
+    orderKimiSourceMessages(sourceMessages) {
+      const byId = new Map();
+      for (const sourceMessage of sourceMessages) {
+        if (sourceMessage && sourceMessage.id) {
+          byId.set(sourceMessage.id, sourceMessage);
+        }
+      }
+
+      const roots = sourceMessages.filter((sourceMessage) => {
+        const parentId = sourceMessage && sourceMessage.parentId;
+        return !parentId || !byId.has(parentId);
+      });
+
+      if (roots.length === 1 && roots[0] && roots[0].id) {
+        const ordered = [];
+        const seen = new Set();
+        let current = roots[0];
+        while (current && current.id && !seen.has(current.id)) {
+          seen.add(current.id);
+          ordered.push(current);
+          let next = null;
+          const childIds = Array.isArray(current.childrenMessageIds)
+            ? current.childrenMessageIds
+            : [];
+          for (const childId of childIds) {
+            if (byId.has(childId)) {
+              next = byId.get(childId);
+            }
+          }
+          if (!next) {
+            next =
+              sourceMessages.find(
+                (sourceMessage) => sourceMessage && sourceMessage.parentId === current.id
+              ) || null;
+          }
+          current = next;
+        }
+        if (ordered.length === sourceMessages.length) {
+          return ordered;
+        }
+      }
+
+      const timed = sourceMessages.map((sourceMessage, index) => ({
+        sourceMessage,
+        index,
+        time: sourceMessage && sourceMessage.createTime
+          ? new Date(sourceMessage.createTime).getTime()
+          : 0,
+      }));
+      const distinctTimes = new Set(timed.map((item) => item.time).filter(Boolean));
+      if (distinctTimes.size > 1) {
+        timed.sort((left, right) => left.time - right.time || left.index - right.index);
+        return timed.map((item) => item.sourceMessage);
+      }
+
+      return sourceMessages;
+    },
+
     buildKimiChatFromMessages(chatInfo, sourceMessages) {
       if (!Array.isArray(sourceMessages)) return null;
 
+      const orderedMessages = this.orderKimiSourceMessages(sourceMessages);
+
       const messages = [];
       let chatIndex = 1;
-      for (const sourceMessage of sourceMessages) {
+      for (const sourceMessage of orderedMessages) {
         const role = String(sourceMessage.role || "").toLowerCase();
         let author = "";
         if (role === "user") {
@@ -4471,6 +4531,17 @@
       debugButton.onclick = () => ChatExporter.downloadDebugArchive();
       container.appendChild(debugButton);
 
+      if (CURRENT_PLATFORM === KIMI) {
+        container.querySelectorAll("button").forEach((button) => {
+          button.style.setProperty("position", "static", "important");
+          button.style.setProperty("margin-top", "0", "important");
+          button.style.setProperty("top", "auto", "important");
+          button.style.setProperty("bottom", "auto", "important");
+          button.style.setProperty("left", "auto", "important");
+          button.style.setProperty("right", "auto", "important");
+        });
+      }
+
       document.body.appendChild(container);
       if (CURRENT_PLATFORM === GROK && ChatExporter._grokFullChat) {
         ChatExporter.keepVisibleGrokMatches(ChatExporter._grokFullChat);
@@ -4503,11 +4574,46 @@
      * Generates and updates the content of the outline div.
      * This function should be called whenever the chat data changes.
      */
+    pinKimiOutline(outlineContainer) {
+      if (CURRENT_PLATFORM !== KIMI || !outlineContainer) return;
+      const collapsed = UIManager._outlineIsCollapsed;
+      const rules = {
+        display: outlineContainer.style.display === "none" ? "none" : "flex",
+        "flex-direction": "column",
+        position: "fixed",
+        width: "300px",
+        "min-height": collapsed ? "30px" : "160px",
+        "max-height": collapsed ? "30px" : "350px",
+        height: "auto",
+        overflow: collapsed ? "hidden" : "auto",
+        "background-color": "#ffffff",
+        color: "#333333",
+        opacity: "1",
+        "font-size": "12px",
+        "line-height": "1.3",
+        "box-sizing": "border-box",
+        "z-index": "9998",
+      };
+      for (const name of Object.keys(rules)) {
+        outlineContainer.style.setProperty(name, rules[name], "important");
+      }
+      outlineContainer.querySelectorAll("*").forEach((node) => {
+        node.style.setProperty("position", "static", "important");
+        node.style.setProperty("color", "#333333", "important");
+        node.style.setProperty("opacity", "1", "important");
+        node.style.setProperty("visibility", "visible", "important");
+      });
+    },
+
     generateOutlineContent() {
       const outlineContainer = document.querySelector(
         `#${OUTLINE_CONTAINER_ID}`
       );
       if (!outlineContainer) return;
+
+      if (CURRENT_PLATFORM === KIMI) {
+        setTimeout(() => UIManager.pinKimiOutline(outlineContainer), 0);
+      }
 
       // Extract fresh chat data
       let freshChatData = null;
