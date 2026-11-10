@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.18
+// @version      3.3.19
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page and the network calls. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -63,11 +63,9 @@
       if (window.__exporterNet) return;
       var records = [];
       window.__exporterNet = records;
-      var maxBody = 1500000;
-      var clip = function (value) {
-        var text = typeof value === "string" ? value : "";
-        if (text.length <= maxBody) return text;
-        return text.slice(0, maxBody) + "\\n…[truncated]";
+      var remember = function (entry) {
+        records.push(entry);
+        if (records.length > 60) records.shift();
       };
       var originalFetch = window.fetch;
       if (typeof originalFetch === "function") {
@@ -75,59 +73,18 @@
           var started = Date.now();
           var url = typeof input === "string" ? input : (input && input.url) || "";
           var method = (init && init.method) || (input && input.method) || "GET";
-          var requestBody = "";
-          if (init && typeof init.body === "string") requestBody = clip(init.body);
-          var entry = { kind: "fetch", url: String(url), method: String(method), started: started, requestBody: requestBody };
-          records.push(entry);
+          var entry = { kind: "fetch", url: String(url), method: String(method), started: started };
+          remember(entry);
           return originalFetch.apply(this, arguments).then(function (response) {
             entry.status = response.status;
             entry.ok = response.ok;
-            response.clone().text().then(function (text) {
-              entry.responseBody = clip(text);
-              entry.ms = Date.now() - started;
-            }).catch(function (error) {
-              entry.responseError = String(error);
-            });
+            entry.ms = Date.now() - started;
             return response;
           }, function (error) {
             entry.error = String(error);
             throw error;
           });
         };
-      }
-      var OriginalXHR = window.XMLHttpRequest;
-      if (typeof OriginalXHR === "function") {
-        var Wrapped = function () {
-          var xhr = new OriginalXHR();
-          var method = "";
-          var url = "";
-          var open = xhr.open;
-          xhr.open = function (nextMethod, nextUrl) {
-            method = nextMethod;
-            url = nextUrl;
-            return open.apply(xhr, arguments);
-          };
-          var send = xhr.send;
-          xhr.send = function (body) {
-            var entry = {
-              kind: "xhr",
-              method: String(method || ""),
-              url: String(url || ""),
-              started: Date.now(),
-              requestBody: typeof body === "string" ? clip(body) : ""
-            };
-            records.push(entry);
-            xhr.addEventListener("loadend", function () {
-              entry.status = xhr.status;
-              entry.responseBody = clip(typeof xhr.responseText === "string" ? xhr.responseText : "");
-              entry.ms = Date.now() - entry.started;
-            });
-            return send.apply(xhr, arguments);
-          };
-          return xhr;
-        };
-        Wrapped.prototype = OriginalXHR.prototype;
-        window.XMLHttpRequest = Wrapped;
       }
     })();`;
     const parent = document.documentElement || document.head || document.body;
@@ -139,7 +96,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.18";
+  const EXPORTER_VERSION = "3.3.19";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1771,6 +1728,8 @@
       const absolute = new URL(url, location.origin).href;
       const headers = { Accept: "application/json" };
       if (body) headers["Content-Type"] = "application/json";
+      const pageWindow = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+      const pageFetch = (pageWindow.fetch || fetch).bind(pageWindow);
 
       const viaFetch = () => {
         const fetchOptions = {
@@ -1782,37 +1741,47 @@
         if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) {
           fetchOptions.signal = AbortSignal.timeout(20000);
         }
-        return fetch(absolute, fetchOptions).then(async (res) => ({
+        return pageFetch(absolute, fetchOptions).then(async (res) => ({
           ok: res.ok,
           status: res.status,
           text: await res.text(),
         }));
       };
 
-      if (typeof GM_xmlhttpRequest !== "function") return viaFetch();
-
-      return new Promise((resolve, reject) => {
-        GM_xmlhttpRequest({
-          method,
+      const remember = (res) => {
+        this._grokLastProbe = {
           url: absolute,
-          headers,
-          data: body ? JSON.stringify(body) : undefined,
-          anonymous: false,
-          timeout: 20000,
-          onload: (res) =>
-            resolve({
-              ok: res.status >= 200 && res.status < 300,
-              status: res.status,
-              text: res.responseText || "",
-            }),
-          onerror: () => {
-            viaFetch().then(resolve, reject);
-          },
-          ontimeout: () => {
-            viaFetch().then(resolve, reject);
-          },
+          status: res && res.status,
+          body: res && res.text ? String(res.text).slice(0, 300) : "",
+        };
+        return res;
+      };
+
+      return viaFetch()
+        .then(remember)
+        .catch((error) => {
+          if (typeof GM_xmlhttpRequest !== "function") throw error;
+          return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+              method,
+              url: absolute,
+              headers,
+              data: body ? JSON.stringify(body) : undefined,
+              anonymous: false,
+              timeout: 20000,
+              onload: (res) =>
+                resolve(
+                  remember({
+                    ok: res.status >= 200 && res.status < 300,
+                    status: res.status,
+                    text: res.responseText || "",
+                  })
+                ),
+              onerror: () => reject(error),
+              ontimeout: () => reject(error),
+            });
+          });
         });
-      });
     },
 
     async grokRequestJson(url, options) {
@@ -2582,6 +2551,20 @@
 
     async fetchGrokPrivateChat(conversationId) {
       const encoded = encodeURIComponent(conversationId);
+      const listed = await this.grokRequestJson(
+        `/rest/app-chat/conversations/${encoded}/responses`
+      );
+      const listedResponses = (listed && listed.responses) || [];
+      if (listedResponses.length) {
+        const detail = await this.grokRequestJson(
+          `/rest/app-chat/conversations_v2/${encoded}`
+        );
+        const conversation = (detail && (detail.conversation || detail)) || {};
+        const title =
+          (conversation && (conversation.title || conversation.name)) || "";
+        return this.buildGrokChatFromResponses(title, listedResponses);
+      }
+
       const detail = await this.grokRequestJson(
         `/rest/app-chat/conversations_v2/${encoded}`
       );
@@ -5485,14 +5468,15 @@
      * and to regenerate the outline on DOM changes.
      */
     initObserver() {
-      const observer = new MutationObserver((mutations) => {
-        // Only re-add export controls if they are missing
+      let outlineTimer = null;
+      const observer = new MutationObserver(() => {
         if (!document.querySelector(`#${EXPORT_CONTAINER_ID}`)) {
           UIManager.addExportControls();
         }
-        // Always ensure outline controls are present and regenerate content on changes
-        // This covers new messages, and for Gemini, scrolling up to load more content.
-        UIManager.addOutlineControls();
+        clearTimeout(outlineTimer);
+        outlineTimer = setTimeout(() => {
+          UIManager.addOutlineControls();
+        }, 400);
       });
 
       // Selector that includes chat messages and where new messages are added
