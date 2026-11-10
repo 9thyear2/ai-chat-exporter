@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.17
+// @version      3.3.18
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page and the network calls. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -139,7 +139,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.17";
+  const EXPORTER_VERSION = "3.3.18";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -4391,6 +4391,106 @@
     _initialListenersAttached: false, // Track if the URL change handlers are initialized
     autoScrollEnabled: GM_getValue("gm_auto_scroll_enabled", true),
 
+    exporterChrome() {
+      let chrome = document.getElementById("export-chrome");
+      if (chrome) return chrome;
+      chrome = document.createElement("div");
+      chrome.id = "export-chrome";
+      Utils.applyStyles(chrome, {
+        position: "fixed",
+        bottom: savedVerticalPos,
+        right: savedHorizontalPos,
+        zIndex: "10000",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "flex-end",
+        gap: "8px",
+      });
+      try {
+        const saved = sessionStorage.getItem("exporter-chrome-pos");
+        if (saved) {
+          const position = JSON.parse(saved);
+          if (typeof position.right === "number" && typeof position.bottom === "number") {
+            chrome.style.right = position.right + "px";
+            chrome.style.bottom = position.bottom + "px";
+          }
+        }
+      } catch (error) {
+        // A bad saved position just leaves the default corner.
+      }
+      document.body.appendChild(chrome);
+      return chrome;
+    },
+
+    dockExporterPiece(element) {
+      const chrome = UIManager.exporterChrome();
+      element.style.setProperty("position", "static", "important");
+      element.style.setProperty("bottom", "auto", "important");
+      element.style.setProperty("right", "auto", "important");
+      element.style.setProperty("left", "auto", "important");
+      element.style.setProperty("top", "auto", "important");
+      if (element.parentElement === chrome) return;
+      if (element.id === OUTLINE_CONTAINER_ID) {
+        chrome.insertBefore(element, chrome.firstChild);
+      } else {
+        chrome.appendChild(element);
+      }
+    },
+
+    rememberChromePosition(chrome) {
+      const right = parseFloat(chrome.style.right);
+      const bottom = parseFloat(chrome.style.bottom);
+      if (!Number.isFinite(right) || !Number.isFinite(bottom)) return;
+      try {
+        sessionStorage.setItem(
+          "exporter-chrome-pos",
+          JSON.stringify({ right: right, bottom: bottom })
+        );
+      } catch (error) {
+        // Moving still works for this page if storage is blocked.
+      }
+    },
+
+    attachChromeDrag(handle) {
+      if (handle.dataset.dragReady === "yes") return;
+      handle.dataset.dragReady = "yes";
+      let drag = null;
+      handle.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        const chrome = document.getElementById("export-chrome");
+        if (!chrome) return;
+        event.preventDefault();
+        const rect = chrome.getBoundingClientRect();
+        drag = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          right: window.innerWidth - rect.right,
+          bottom: window.innerHeight - rect.bottom,
+        };
+        handle.setPointerCapture(event.pointerId);
+      });
+      handle.addEventListener("pointermove", (event) => {
+        if (!drag || event.pointerId !== drag.pointerId) return;
+        const chrome = document.getElementById("export-chrome");
+        if (!chrome) return;
+        const nextRight = drag.right - (event.clientX - drag.startX);
+        const nextBottom = drag.bottom - (event.clientY - drag.startY);
+        const maxRight = Math.max(0, window.innerWidth - chrome.offsetWidth);
+        const maxBottom = Math.max(0, window.innerHeight - chrome.offsetHeight);
+        chrome.style.right = Math.max(0, Math.min(maxRight, nextRight)) + "px";
+        chrome.style.bottom = Math.max(0, Math.min(maxBottom, nextBottom)) + "px";
+      });
+      const finish = (event) => {
+        if (!drag || event.pointerId !== drag.pointerId) return;
+        const chrome = document.getElementById("export-chrome");
+        drag = null;
+        if (chrome) UIManager.rememberChromePosition(chrome);
+      };
+      handle.addEventListener("pointerup", finish);
+      handle.addEventListener("pointercancel", finish);
+    },
+
     /**
      * Adds the export buttons and auto-scroll status to the current page.
      */
@@ -4458,7 +4558,23 @@
         container.appendChild(matchStatus);
       }
 
-      // --- 2. Markdown Button ---
+      // --- 2. Drag handle. The outline is in the same frame, so it moves too. ---
+      const dragHandle = document.createElement("button");
+      dragHandle.id = "export-drag-handle";
+      dragHandle.type = "button";
+      dragHandle.textContent = "⋮⋮";
+      dragHandle.title = "Drag to move the exporter. The outline moves with it.";
+      Utils.applyStyles(dragHandle, {
+        ...BUTTON_BASE_PROPS,
+        padding: "0 8px",
+        cursor: "grab",
+        touchAction: "none",
+      });
+      dragHandle.addEventListener("click", (event) => event.preventDefault());
+      UIManager.attachChromeDrag(dragHandle);
+      container.appendChild(dragHandle);
+
+      // --- 3. Markdown Button ---
       const markdownButton = document.createElement("button");
       markdownButton.id = "export-markdown-btn";
       markdownButton.textContent = "↓ Export MD";
@@ -4467,7 +4583,7 @@
       markdownButton.onclick = () => ChatExporter.initiateExport("markdown");
       container.appendChild(markdownButton);
 
-      // --- 3. JSON Button ---
+      // --- 4. JSON Button ---
       const jsonButton = document.createElement("button");
       jsonButton.id = "export-json-btn";
       jsonButton.textContent = "↓ JSON";
@@ -4479,7 +4595,7 @@
       jsonButton.onclick = () => ChatExporter.initiateExport("json");
       container.appendChild(jsonButton);
 
-      // --- 4. Settings Button ---
+      // --- 5. Settings Button ---
       const settingsButton = document.createElement("button");
       settingsButton.className = "export-button-settings";
       settingsButton.textContent = "⚙️";
@@ -4543,6 +4659,7 @@
       }
 
       document.body.appendChild(container);
+      UIManager.dockExporterPiece(container);
       if (CURRENT_PLATFORM === GROK && ChatExporter._grokFullChat) {
         ChatExporter.keepVisibleGrokMatches(ChatExporter._grokFullChat);
       }
@@ -4567,6 +4684,7 @@
         Utils.applyStyles(outlineContainer, OUTLINE_CONTAINER_COLLAPSED_PROPS);
       }
 
+      UIManager.dockExporterPiece(outlineContainer);
       UIManager.generateOutlineContent();
     },
 
@@ -4580,7 +4698,7 @@
       const rules = {
         display: outlineContainer.style.display === "none" ? "none" : "flex",
         "flex-direction": "column",
-        position: "fixed",
+        position: "static",
         width: "300px",
         "min-height": "0",
         "max-height": collapsed ? "30px" : "350px",
@@ -4603,6 +4721,7 @@
         node.style.setProperty("opacity", "1", "important");
         node.style.setProperty("visibility", "visible", "important");
       });
+      UIManager.dockExporterPiece(outlineContainer);
     },
 
     generateOutlineContent() {
