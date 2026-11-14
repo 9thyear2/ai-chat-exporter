@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.20
+// @version      3.3.21
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page and the network calls. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -97,7 +97,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.20";
+  const EXPORTER_VERSION = "3.3.21";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1023,58 +1023,102 @@
     },
 
     /**
-     * Ask Brave paints each question in .user-bubble and each answer in
-     * .llm-output. This is a first pass so a debug dump from the page is useful.
+     * One Ask Brave round is a .tap-round: the question, the answer, and the
+     * source cards. The left sidebar and the Copy / Try again row are not part
+     * of the thread.
      */
     extractBraveAskChatData(doc) {
-      const turns = [...doc.querySelectorAll(".user-bubble, .deep-research-query, .llm-output")].filter(
-        (node) => {
-          const kind = node.classList.contains("user-bubble")
-            ? ".user-bubble"
-            : node.classList.contains("deep-research-query")
-              ? ".deep-research-query"
-              : ".llm-output";
-          return !node.parentElement || !node.parentElement.closest(kind);
-        }
-      );
-      if (!turns.length) return null;
-
+      const center = doc.querySelector(".ask-center-content") || doc.body;
+      const rounds = [...center.querySelectorAll(".tap-round")];
       const messages = [];
       let chatIndex = 1;
-      for (const node of turns) {
-        const isUser =
-          node.classList.contains("user-bubble") ||
-          node.classList.contains("deep-research-query");
-        const clone = node.cloneNode(true);
-        clone
-          .querySelectorAll(".user-message-actions, .user-bubble-toggle, button")
-          .forEach((button) => button.remove());
-        const text = (clone.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
-        if (!text) continue;
+
+      const pushMessage = (author, node, text, partial) => {
+        const cleaned = String(text || "").replace(/\n{3,}/g, "\n\n").trim();
+        if (!cleaned || !node) return;
         messages.push({
-          id: (isUser ? "user-" : "ai-") + messages.length,
-          author: isUser ? "user" : "ai",
-          contentHtml: clone,
-          contentText: text,
+          id: (author === "user" ? "user-" : "ai-") + messages.length,
+          author: author,
+          contentHtml: node,
+          contentText: cleaned,
           timestamp: new Date(),
           originalIndex: chatIndex,
+          partial: partial === true,
         });
-        if (!isUser) chatIndex += 1;
+        if (author !== "user") chatIndex += 1;
+      };
+
+      const sourceList = (round) => {
+        const list = doc.createElement("ul");
+        const seen = new Set();
+        let count = 0;
+        round.querySelectorAll("a.enrichment-card-item").forEach((card) => {
+          const href = card.getAttribute("href") || "";
+          if (!href || seen.has(href)) return;
+          seen.add(href);
+          const titleNode = card.querySelector(".line-clamp-2");
+          const siteNode = card.querySelector(".enrichment-card-site .text-ellipsis");
+          const title = ((titleNode && titleNode.textContent) || "").trim();
+          const site = ((siteNode && siteNode.textContent) || "").trim();
+          const item = doc.createElement("li");
+          const link = doc.createElement("a");
+          link.href = href;
+          link.textContent = title || site || href;
+          item.appendChild(link);
+          if (site && title) {
+            item.appendChild(doc.createTextNode(" (" + site + ")"));
+          }
+          list.appendChild(item);
+          count += 1;
+        });
+        if (!count) return null;
+        const block = doc.createElement("div");
+        const heading = doc.createElement("h2");
+        heading.textContent = "Sources";
+        block.appendChild(heading);
+        block.appendChild(list);
+        return block;
+      };
+
+      if (rounds.length) {
+        for (const round of rounds) {
+          const question = round.querySelector(".user-bubble-text");
+          const questionText = question ? question.innerText : "";
+          if (question && questionText.trim()) {
+            pushMessage("user", question.cloneNode(true), questionText, false);
+          }
+          const answer = round.querySelector(".message.assistant.llm-output, .llm-output");
+          if (!answer) continue;
+          const answerClone = answer.cloneNode(true);
+          answerClone
+            .querySelectorAll("button, svg, .inline-citation")
+            .forEach((node) => node.remove());
+          const sources = sourceList(round);
+          if (sources) answerClone.appendChild(sources);
+          const stillStreaming = !round.classList.contains("is-complete");
+          pushMessage("ai", answerClone, answerClone.innerText, stillStreaming);
+        }
+      } else {
+        const turns = [...center.querySelectorAll(".user-bubble-text, .llm-output")];
+        for (const node of turns) {
+          const isUser = node.classList.contains("user-bubble-text");
+          const clone = node.cloneNode(true);
+          clone.querySelectorAll("button, svg").forEach((child) => child.remove());
+          pushMessage(isUser ? "user" : "ai", clone, clone.innerText, false);
+        }
       }
+
       if (!messages.length) return null;
 
-      let rawTitle = (doc.title || "")
-        .replace(/\s*[-|]\s*Ask Brave\s*$/i, "")
-        .replace(/^Brave Search\s*[-|]\s*/i, "")
-        .trim();
-      if (!rawTitle || /^brave search$/i.test(rawTitle)) {
-        const firstQuestion = messages.find((message) => message.author === "user");
-        rawTitle = firstQuestion
-          ? firstQuestion.contentText.replace(/\s+/g, " ").slice(0, 80)
-          : "Ask Brave";
-      }
+      const firstQuestion = messages.find((message) => message.author === "user");
+      let rawTitle = firstQuestion
+        ? firstQuestion.contentText.replace(/\s+/g, " ").trim()
+        : (doc.title || "").replace(/\s*[-|]\s*Ask Brave\s*$/i, "").trim();
+      if (rawTitle.length > 80) rawTitle = rawTitle.slice(0, 80).trim();
+      if (!rawTitle) rawTitle = "Ask Brave";
       const parsedTitle = Utils.parseChatTitleAndTags(rawTitle);
-      const conversationId = new URLSearchParams(location.search || "").get("conversation") || "";
+      const conversationId =
+        new URLSearchParams(location.search || "").get("conversation") || "";
 
       return {
         _raw_title: rawTitle,
@@ -3612,6 +3656,18 @@
      * @param {TurndownService} turndownServiceInstance - Configured TurndownService.
      */
     setupTurndownRules(turndownServiceInstance) {
+      if (CURRENT_PLATFORM === BRAVE) {
+        turndownServiceInstance.addRule("braveDropChrome", {
+          filter: (node) =>
+            node.nodeName === "BUTTON" ||
+            node.nodeName === "SVG" ||
+            (node.classList &&
+              (node.classList.contains("inline-citation") ||
+                node.classList.contains("user-message-actions") ||
+                node.classList.contains("tap-followups"))),
+          replacement: () => "",
+        });
+      }
       if (CURRENT_PLATFORM === CHATGPT) {
         turndownServiceInstance.addRule("chatgptRemoveReactions", {
           filter: (node) =>
