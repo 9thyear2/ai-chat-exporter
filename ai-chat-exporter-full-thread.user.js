@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI AI Chat Exporter by RevivalStack
+// @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.19
-// @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page and the network calls. No scrolling.
+// @version      3.3.20
+// @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page and the network calls. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
 // @license      MIT License
@@ -14,6 +14,7 @@
 // @match        https://grok.com/*
 // @match        https://www.kimi.ai/*
 // @match        https://kimi.ai/*
+// @match        https://search.brave.com/ask*
 // @connect      www.kimi.ai
 // @connect      kimi.ai
 // Open WebUI is self-hosted. The matches below cover localhost, loopback,
@@ -96,7 +97,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.19";
+  const EXPORTER_VERSION = "3.3.20";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -434,6 +435,8 @@
 
   const KIMI = "kimi";
   const KIMI_HOSTNAMES = ["kimi.ai"];
+  const BRAVE = "brave";
+  const BRAVE_HOSTNAMES = ["search.brave.com"];
   const GROK_MESSAGE_SELECTOR = "div[id^='response-']";
   const GROK_CONTENT_SELECTOR = ".response-content-markdown";
   const GROK_USER_INDICATOR = ".items-end";
@@ -507,6 +510,12 @@
     }
     if (KIMI_HOSTNAMES.some((host) => HOSTNAME === host || HOSTNAME.endsWith("." + host))) {
       return KIMI;
+    }
+    if (
+      BRAVE_HOSTNAMES.some((host) => HOSTNAME === host || HOSTNAME.endsWith("." + host)) &&
+      (location.pathname === "/ask" || location.pathname.startsWith("/ask/"))
+    ) {
+      return BRAVE;
     }
     if (hostLooksLikeLocalOpenWebUI(HOSTNAME)) {
       return OPEN_WEBUI;
@@ -1010,6 +1019,74 @@
         exportedAt: new Date(),
         exporterVersion: EXPORTER_VERSION,
         threadUrl: Utils.getCleanUrl(),
+      };
+    },
+
+    /**
+     * Ask Brave paints each question in .user-bubble and each answer in
+     * .llm-output. This is a first pass so a debug dump from the page is useful.
+     */
+    extractBraveAskChatData(doc) {
+      const turns = [...doc.querySelectorAll(".user-bubble, .deep-research-query, .llm-output")].filter(
+        (node) => {
+          const kind = node.classList.contains("user-bubble")
+            ? ".user-bubble"
+            : node.classList.contains("deep-research-query")
+              ? ".deep-research-query"
+              : ".llm-output";
+          return !node.parentElement || !node.parentElement.closest(kind);
+        }
+      );
+      if (!turns.length) return null;
+
+      const messages = [];
+      let chatIndex = 1;
+      for (const node of turns) {
+        const isUser =
+          node.classList.contains("user-bubble") ||
+          node.classList.contains("deep-research-query");
+        const clone = node.cloneNode(true);
+        clone
+          .querySelectorAll(".user-message-actions, .user-bubble-toggle, button")
+          .forEach((button) => button.remove());
+        const text = (clone.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
+        if (!text) continue;
+        messages.push({
+          id: (isUser ? "user-" : "ai-") + messages.length,
+          author: isUser ? "user" : "ai",
+          contentHtml: clone,
+          contentText: text,
+          timestamp: new Date(),
+          originalIndex: chatIndex,
+        });
+        if (!isUser) chatIndex += 1;
+      }
+      if (!messages.length) return null;
+
+      let rawTitle = (doc.title || "")
+        .replace(/\s*[-|]\s*Ask Brave\s*$/i, "")
+        .replace(/^Brave Search\s*[-|]\s*/i, "")
+        .trim();
+      if (!rawTitle || /^brave search$/i.test(rawTitle)) {
+        const firstQuestion = messages.find((message) => message.author === "user");
+        rawTitle = firstQuestion
+          ? firstQuestion.contentText.replace(/\s+/g, " ").slice(0, 80)
+          : "Ask Brave";
+      }
+      const parsedTitle = Utils.parseChatTitleAndTags(rawTitle);
+      const conversationId = new URLSearchParams(location.search || "").get("conversation") || "";
+
+      return {
+        _raw_title: rawTitle,
+        title: parsedTitle.title,
+        tags: parsedTitle.tags,
+        author: BRAVE,
+        messages: messages,
+        messageCount: messages.filter((message) => message.author === "user").length,
+        exportedAt: new Date(),
+        exporterVersion: EXPORTER_VERSION,
+        threadUrl: location.origin + location.pathname + location.search,
+        conversationId: conversationId,
       };
     },
 
@@ -4744,6 +4821,9 @@
           freshChatData = ChatExporter.extractOpenWebUIChatData();
           ChatExporter.scheduleOpenWebUILoad();
           break;
+        case BRAVE:
+          freshChatData = ChatExporter.extractBraveAskChatData(document);
+          break;
         default:
           outlineContainer.style.display = "none"; // Hide if not supported
           return;
@@ -5718,5 +5798,11 @@
   };
 
   // --- Script Initialization ---
-  UIManager.init();
+  const onBraveSearch =
+    HOSTNAME === "search.brave.com" || HOSTNAME.endsWith(".search.brave.com");
+  if (onBraveSearch && CURRENT_PLATFORM !== BRAVE) {
+    // Regular Brave results. Stay out of the way until an Ask page loads.
+  } else {
+    UIManager.init();
+  }
 })();
