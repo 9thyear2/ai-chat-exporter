@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.21
+// @version      3.3.22
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page and the network calls. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -97,7 +97,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.21";
+  const EXPORTER_VERSION = "3.3.22";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -2389,10 +2389,22 @@
 
     _grokKeptBubbles: new Map(),
 
+    grokResponseElementId(element) {
+      const id = ((element && element.id) || "").replace(/^response-/, "");
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+          id
+        )
+      ) {
+        return "";
+      }
+      return id;
+    },
+
     captureVisibleGrokBubbles() {
       const collected = new Map();
       document.querySelectorAll(GROK_MESSAGE_SELECTOR).forEach((item) => {
-        const id = (item.id || "").replace(/^response-/, "");
+        const id = this.grokResponseElementId(item);
         if (!id) return;
         const md = item.querySelector(GROK_CONTENT_SELECTOR);
         const text = md ? (md.innerText || "").trim() : "";
@@ -2431,7 +2443,7 @@
       if (!chat || !chat.messages) return;
       const interruptedIds = new Set();
       document.querySelectorAll(GROK_MESSAGE_SELECTOR).forEach((item) => {
-        const responseId = (item.id || "").replace(/^response-/, "");
+        const responseId = this.grokResponseElementId(item);
         if (!responseId) return;
         const markdown = item.querySelector(GROK_CONTENT_SELECTOR);
         const markdownText = markdown ? markdown.innerText || "" : "";
@@ -2617,13 +2629,21 @@
         const root = this.findGrokScroller();
         if (!root || root === this._grokObserved) return;
         if (this._grokMatchObserver) this._grokMatchObserver.disconnect();
+        if (this._grokScrollTarget) {
+          this._grokScrollTarget.removeEventListener("scroll", kick);
+        }
         const obs = new MutationObserver(() => kick());
         obs.observe(root, { childList: true, subtree: true });
         this._grokMatchObserver = obs;
+        // Firefox does not deliver a div's scroll event to window, so the
+        // listener has to sit on the list itself or the badge never moves.
+        root.addEventListener("scroll", kick, { passive: true });
+        this._grokScrollTarget = root;
         this._grokObserved = root;
       };
       attach();
       window.addEventListener("scroll", attach, { passive: true, capture: true });
+      this._grokScrollerAttach = setInterval(attach, 1000);
       this._grokMatchKick = kick;
     },
 
@@ -2793,9 +2813,9 @@
       const known = new Set(
         this._grokFullChat.messages.map((msg) => msg.responseId).filter(Boolean)
       );
-      const domIds = [...document.querySelectorAll(GROK_MESSAGE_SELECTOR)].map(
-        (el) => (el.id || "").replace(/^response-/, "")
-      );
+      const domIds = [...document.querySelectorAll(GROK_MESSAGE_SELECTOR)]
+        .map((el) => this.grokResponseElementId(el))
+        .filter(Boolean);
       if (!domIds.length) return true;
       return domIds.every((id) => !id || known.has(id));
     },
