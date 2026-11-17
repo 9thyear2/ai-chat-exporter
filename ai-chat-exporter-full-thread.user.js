@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.25
+// @version      3.3.26
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.25";
+  const EXPORTER_VERSION = "3.3.26";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -6525,36 +6525,51 @@
      */
     initObserver() {
       let outlineTimer = null;
-      const observer = new MutationObserver(() => {
-        if (!document.querySelector(`#${EXPORT_CONTAINER_ID}`)) {
-          UIManager.addExportControls();
+      const restoreControls = () => {
+        try {
+          const existing = document.getElementById(EXPORT_CONTAINER_ID);
+          if (existing && !existing.isConnected) existing.remove();
+          if (!document.getElementById("export-debug-btn")) {
+            if (existing) existing.remove();
+            UIManager.addExportControls();
+          }
+        } catch (error) {
+          ChatExporter._lastError = String(error);
         }
+      };
+      const observer = new MutationObserver(() => {
+        restoreControls();
         clearTimeout(outlineTimer);
         outlineTimer = setTimeout(() => {
-          UIManager.addOutlineControls();
+          try {
+            UIManager.addOutlineControls();
+          } catch (error) {
+            ChatExporter._lastError = String(error);
+          }
         }, 400);
       });
 
-      // Selector that includes chat messages and where new messages are added
-      let targetNode = null;
-      switch (CURRENT_PLATFORM) {
-        case COPILOT:
-          targetNode =
-            document.querySelector('[data-content="conversation"]') ||
-            document.body;
-          break;
-        case GEMINI:
-          targetNode = document.querySelector("#__next") || document.body;
-          break;
-        default:
-          targetNode = document.querySelector("main") || document.body;
-      }
-
-      observer.observe(targetNode, {
-        childList: true,
-        subtree: true,
-        attributes: false,
-      });
+      const watch = () => {
+        const target = document.documentElement || document.body;
+        if (!target || UIManager._exportObserverTarget === target) return;
+        if (UIManager._exportObserverTarget) observer.disconnect();
+        try {
+          observer.observe(target, {
+            childList: true,
+            subtree: true,
+            attributes: false,
+          });
+        } catch (error) {
+          ChatExporter._lastError = String(error);
+          return;
+        }
+        UIManager._exportObserverTarget = target;
+      };
+      watch();
+      setInterval(() => {
+        watch();
+        restoreControls();
+      }, 1000);
 
       // Additionally, for Gemini, listen for scroll events on the window or a specific scrollable div
       // if MutationObserver isn't sufficient for detecting all content loads.
@@ -6685,11 +6700,15 @@
 
       UIManager.setupShortcuts();
 
-      // New: Read collapsed state from localStorage on init
-      const storedCollapsedState = localStorage.getItem(
-        OUTLINE_COLLAPSED_STATE_KEY
-      );
-      UIManager._outlineIsCollapsed = storedCollapsedState === "true";
+      try {
+        const storedCollapsedState = localStorage.getItem(
+          OUTLINE_COLLAPSED_STATE_KEY
+        );
+        UIManager._outlineIsCollapsed = storedCollapsedState === "true";
+      } catch (error) {
+        UIManager._outlineIsCollapsed = false;
+        ChatExporter._lastError = String(error);
+      }
 
       // Add controls after DOM is ready
       if (
@@ -6698,9 +6717,12 @@
       ) {
         // console.log("DOM is ready (complete or interactive). Setting timeout for UI controls.");
         setTimeout(() => {
-          // console.log("Timeout elapsed. Adding export and outline controls.");
-          UIManager.addExportControls();
-          UIManager.addOutlineControls(); // Add outline after buttons
+          try {
+            UIManager.addExportControls();
+            UIManager.addOutlineControls();
+          } catch (error) {
+            ChatExporter._lastError = String(error);
+          }
           // New: Initiate auto-scroll for Gemini after controls are set up
           // console.log("Checking if current host is a Gemini hostname...");
           if (CURRENT_PLATFORM === GEMINI) {
@@ -6714,9 +6736,12 @@
         // console.log("DOM not yet ready. Adding DOMContentLoaded listener.");
         window.addEventListener("DOMContentLoaded", () =>
           setTimeout(() => {
-            // console.log("DOMContentLoaded event fired. Adding export and outline controls after timeout.");
-            UIManager.addExportControls();
-            UIManager.addOutlineControls(); // Add outline after buttons
+            try {
+              UIManager.addExportControls();
+              UIManager.addOutlineControls();
+            } catch (error) {
+              ChatExporter._lastError = String(error);
+            }
             // New: Initiate auto-scroll for Gemini after controls are set up
             // console.log("Checking if current host is a Gemini hostname (from DOMContentLoaded).");
             if (CURRENT_PLATFORM === GEMINI) {
