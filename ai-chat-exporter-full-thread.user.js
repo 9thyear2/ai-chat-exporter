@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.26
+// @version      3.3.27
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.26";
+  const EXPORTER_VERSION = "3.3.27";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -5353,16 +5353,35 @@
     _initialListenersAttached: false, // Track if the URL change handlers are initialized
     autoScrollEnabled: GM_getValue("gm_auto_scroll_enabled", true),
 
+    pinExporterChrome(chrome) {
+      if (!chrome) return;
+      const right = chrome.style.right || savedHorizontalPos;
+      const bottom = chrome.style.bottom || savedVerticalPos;
+      chrome.style.setProperty("position", "fixed", "important");
+      chrome.style.setProperty("right", right, "important");
+      chrome.style.setProperty("bottom", bottom, "important");
+      chrome.style.setProperty("left", "auto", "important");
+      chrome.style.setProperty("top", "auto", "important");
+      chrome.style.setProperty("z-index", "2147483646", "important");
+      chrome.style.setProperty("display", "flex", "important");
+      chrome.style.setProperty("visibility", "visible", "important");
+      chrome.style.setProperty("opacity", "1", "important");
+      chrome.style.setProperty("pointer-events", "auto", "important");
+    },
+
     exporterChrome() {
       let chrome = document.getElementById("export-chrome");
-      if (chrome) return chrome;
+      if (chrome) {
+        UIManager.pinExporterChrome(chrome);
+        return chrome;
+      }
       chrome = document.createElement("div");
       chrome.id = "export-chrome";
       Utils.applyStyles(chrome, {
         position: "fixed",
         bottom: savedVerticalPos,
         right: savedHorizontalPos,
-        zIndex: "10000",
+        zIndex: "2147483646",
         display: "flex",
         flexDirection: "column",
         alignItems: "flex-end",
@@ -5380,7 +5399,8 @@
       } catch (error) {
         // A bad saved position just leaves the default corner.
       }
-      document.body.appendChild(chrome);
+      UIManager.pinExporterChrome(chrome);
+      (document.body || document.documentElement).appendChild(chrome);
       return chrome;
     },
 
@@ -6533,6 +6553,7 @@
             if (existing) existing.remove();
             UIManager.addExportControls();
           }
+          UIManager.pinExporterChrome(document.getElementById("export-chrome"));
         } catch (error) {
           ChatExporter._lastError = String(error);
         }
