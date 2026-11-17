@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.22
-// @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page and the network calls. No scrolling.
+// @version      3.3.25
+// @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
 // @license      MIT License
@@ -56,38 +56,675 @@
 (function () {
   "use strict";
 
+  const DEBUG_BODY_CAP = 262144;
+  const DEBUG_HARD_CAP = 8 * 1024 * 1024;
+  const DEBUG_STALL_MS = 8000;
+  const DEBUG_RAM_CAP = 4 * 1024 * 1024;
+  const DEBUG_FILE_CAP = 16 * 1024 * 1024;
+  const DEBUG_CONSOLE_CAP = 1024 * 1024;
+  const DEBUG_LINE_CAP = 4096;
+  const DEBUG_RECORD_CAP = 3000;
+
+  function exporterRedactToken(token) {
+    const text = String(token);
+    return "[redacted length=" + text.length + " suffix=" + text.slice(-4) + "]";
+  }
+
+  function exporterKeyIsSecret(key) {
+    return /token|secret|password|cookie|authorization|session|credential/i.test(String(key))
+      || /(^|_)auth($|_)/i.test(String(key));
+  }
+
+  function exporterRedactSecretsInText(text) {
+    return String(text)
+      .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, (match) => {
+        const token = match.replace(/^Bearer\s+/i, "");
+        return "Bearer " + exporterRedactToken(token);
+      })
+      .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, (match) => {
+        return exporterRedactToken(match);
+      });
+  }
+
+  function exporterRedactJsonValue(value, key, depth) {
+    const level = depth || 0;
+    if (level > 20) return "[max-depth]";
+    if (typeof value === "string") {
+      if (key && exporterKeyIsSecret(key)) return exporterRedactToken(value);
+      return exporterRedactSecretsInText(value);
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => exporterRedactJsonValue(item, key, level + 1));
+    }
+    if (value && typeof value === "object") {
+      const redacted = {};
+      const names = Object.keys(value);
+      for (let index = 0; index < names.length; index++) {
+        const childKey = names[index];
+        redacted[childKey] = exporterRedactJsonValue(value[childKey], childKey, level + 1);
+      }
+      return redacted;
+    }
+    return value;
+  }
+
+  function exporterRedactBodyText(text, contentType) {
+    const type = String(contentType || "");
+    if (type.indexOf("json") !== -1) {
+      try {
+        return JSON.stringify(exporterRedactJsonValue(JSON.parse(text), ""));
+      } catch (error) {
+        return exporterRedactSecretsInText(text);
+      }
+    }
+    return exporterRedactSecretsInText(text);
+  }
+
+  function exporterRedactUrl(url) {
+    const raw = String(url || "");
+    try {
+      const parsed = new URL(raw, "https://placeholder.local");
+      parsed.searchParams.forEach((value, key) => {
+        if (exporterKeyIsSecret(key)) parsed.searchParams.set(key, exporterRedactToken(value));
+      });
+      const redacted = exporterRedactSecretsInText(parsed.toString());
+      if (raw.indexOf("://") === -1 && redacted.indexOf("https://placeholder.local") === 0) {
+        return redacted.slice("https://placeholder.local".length) || "/";
+      }
+      return redacted;
+    } catch (error) {
+      return exporterRedactSecretsInText(raw);
+    }
+  }
+
+  function exporterRedactStoredValue(key, value) {
+    if (value == null) return value;
+    const text = String(value);
+    if (exporterKeyIsSecret(key)) return exporterRedactToken(text);
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object") {
+        return JSON.stringify(exporterRedactJsonValue(parsed, key));
+      }
+    } catch (error) {
+      // Not JSON. Fall through to the text pass.
+    }
+    return exporterRedactSecretsInText(text);
+  }
+
+  function exporterClassifyBody(response) {
+    if (!response || !response.body || response.bodyUsed) {
+      return { action: "leave", reason: "no-body" };
+    }
+    if (response.status === 204 || response.status === 205 || response.status === 304) {
+      return { action: "leave", reason: "empty-status" };
+    }
+    const type = (response.headers.get("content-type") || "").toLowerCase();
+    if (type.indexOf("text/event-stream") !== -1) {
+      return { action: "leave", reason: "stream" };
+    }
+    const lengthHeader = response.headers.get("content-length");
+    if (lengthHeader == null || lengthHeader === "") {
+      return { action: "leave", reason: "unknown-length" };
+    }
+    const length = Number(lengthHeader);
+    if (!Number.isFinite(length)) {
+      return { action: "leave", reason: "unknown-length" };
+    }
+    if (length > DEBUG_BODY_CAP) {
+      return { action: "leave", reason: "over-cap" };
+    }
+    const textual = type.indexOf("json") !== -1
+      || type.indexOf("text/") !== -1
+      || type.indexOf("+json") !== -1;
+    if (!textual) {
+      return { action: "leave", reason: "not-text" };
+    }
+    return { action: "read", length: length };
+  }
+
+  function exporterConcatBytes(chunks) {
+    let total = 0;
+    for (let index = 0; index < chunks.length; index++) total += chunks[index].byteLength;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (let index = 0; index < chunks.length; index++) {
+      out.set(chunks[index], offset);
+      offset += chunks[index].byteLength;
+    }
+    return out;
+  }
+
+  async function exporterReadOwnedBody(response) {
+    const reader = response.body.getReader();
+    const chunks = [];
+    const saved = [];
+    let total = 0;
+    let savedBytes = 0;
+    let complete = false;
+    let reason = "";
+    let stallTimer = null;
+    const nextRead = () => new Promise((resolve, reject) => {
+      stallTimer = setTimeout(() => resolve({ stalled: true }), DEBUG_STALL_MS);
+      reader.read().then(
+        (result) => {
+          clearTimeout(stallTimer);
+          resolve(result);
+        },
+        (error) => {
+          clearTimeout(stallTimer);
+          reject(error);
+        }
+      );
+    });
+    try {
+      while (true) {
+        const step = await nextRead();
+        if (step.stalled) {
+          reason = "stalled";
+          try { await reader.cancel(); } catch (cancelError) { /* owned reader */ }
+          break;
+        }
+        if (step.done) {
+          complete = true;
+          break;
+        }
+        const value = step.value;
+        total += value.byteLength;
+        if (total > DEBUG_HARD_CAP) {
+          reason = "hard-cap";
+          chunks.push(value);
+          try { await reader.cancel(); } catch (cancelError) { /* owned reader */ }
+          break;
+        }
+        chunks.push(value);
+        if (savedBytes < DEBUG_BODY_CAP) {
+          const room = DEBUG_BODY_CAP - savedBytes;
+          if (value.byteLength <= room) {
+            saved.push(value);
+            savedBytes += value.byteLength;
+          } else {
+            saved.push(value.slice(0, room));
+            savedBytes += room;
+          }
+        }
+      }
+    } catch (error) {
+      reason = "read-error: " + error;
+    } finally {
+      try { reader.releaseLock(); } catch (releaseError) { /* already released */ }
+    }
+    return {
+      pageBytes: exporterConcatBytes(chunks),
+      savedBytes: exporterConcatBytes(saved),
+      complete: complete,
+      reason: reason,
+    };
+  }
+
+  function exporterResponseInit(response) {
+    const headers = new Headers();
+    try {
+      response.headers.forEach((value, key) => {
+        const lower = key.toLowerCase();
+        if (lower === "content-length" || lower === "content-encoding" || lower === "transfer-encoding") return;
+        try { headers.append(key, value); } catch (headerError) { /* forbidden header */ }
+      });
+    } catch (error) {
+      // Header walk failed. Status alone is still enough.
+    }
+    return { status: response.status, statusText: response.statusText, headers: headers };
+  }
+
+  function exporterReplacementResponse(response, pageBytes) {
+    const init = exporterResponseInit(response);
+    try {
+      return new Response(pageBytes, init);
+    } catch (error) {
+      return new Response(pageBytes, { status: response.status, statusText: response.statusText });
+    }
+  }
+
+  function exporterRememberBody(state, entry, text, contentType) {
+    if (!text) {
+      entry.body = "empty";
+      return;
+    }
+    if (state.ramBytes + text.length > DEBUG_RAM_CAP) {
+      entry.body = "dropped";
+      entry.reason = "ram-cap";
+      return;
+    }
+    const record = {
+      id: "body-" + state.nextBodyId,
+      text: text,
+      contentType: contentType || "",
+      where: "ram",
+      bytes: text.length,
+      reason: entry.reason || "",
+    };
+    state.nextBodyId += 1;
+    state.bodies.push(record);
+    state.ramBytes += text.length;
+    entry.body = "ram";
+    entry.bodyId = record.id;
+    entry.bodyBytes = text.length;
+    if (!state.worker || state.fileBytes > DEBUG_FILE_CAP) return;
+    const name = record.id + ".txt";
+    exporterWorkerCall(state, {
+      type: "write",
+      session: state.session,
+      name: name,
+      text: text,
+    }).then((result) => {
+      if (!result || !result.ok) {
+        record.reason = (result && result.reason) || "file-failed";
+        return;
+      }
+      if (record.where === "ram") {
+        state.ramBytes -= record.bytes;
+        state.fileBytes += record.bytes;
+        record.where = "file";
+        record.text = "";
+      }
+      entry.body = "file";
+    });
+  }
+
+  function exporterWorkerCall(state, message) {
+    return new Promise((resolve) => {
+      if (!state.worker) {
+        resolve({ ok: false, reason: "worker-unavailable" });
+        return;
+      }
+      const id = state.nextCallId;
+      state.nextCallId += 1;
+      message.id = id;
+      state.pending.set(id, resolve);
+      try {
+        state.worker.postMessage(message);
+      } catch (error) {
+        state.pending.delete(id);
+        resolve({ ok: false, reason: String(error) });
+      }
+    });
+  }
+
+  async function exporterMaybeCapture(state, response, entry) {
+    const decision = exporterClassifyBody(response);
+    if (decision.action !== "read") {
+      entry.body = "left";
+      entry.reason = decision.reason;
+      return response;
+    }
+    const read = await exporterReadOwnedBody(response);
+    const contentType = response.headers.get("content-type") || "";
+    let savedText = "";
+    try {
+      savedText = new TextDecoder("utf-8", { fatal: false }).decode(read.savedBytes);
+    } catch (error) {
+      savedText = "";
+      read.reason = read.reason || ("decode-error: " + error);
+    }
+    if (!read.complete) entry.reason = read.reason || "partial";
+    entry.body = read.complete ? "captured" : "partial";
+    exporterRememberBody(state, entry, savedText, contentType);
+    if (!read.complete && entry.body !== "dropped") entry.body = "partial";
+    return exporterReplacementResponse(response, read.pageBytes);
+  }
+
+  function exporterConsolePreview(value) {
+    try {
+      if (typeof value === "string") {
+        return value.length > DEBUG_LINE_CAP ? value.slice(0, DEBUG_LINE_CAP) : value;
+      }
+      if (typeof value === "number" || typeof value === "boolean" || value == null) {
+        return String(value);
+      }
+      const preview = { type: typeof value };
+      if (value && typeof value.message === "string") {
+        preview.message = value.message.length > DEBUG_LINE_CAP
+          ? value.message.slice(0, DEBUG_LINE_CAP)
+          : value.message;
+      }
+      if (value && typeof value.stack === "string") {
+        preview.stack = value.stack.length > DEBUG_LINE_CAP
+          ? value.stack.slice(0, DEBUG_LINE_CAP)
+          : value.stack;
+      }
+      return preview;
+    } catch (error) {
+      return { type: "unreadable" };
+    }
+  }
+
+  function exporterPushConsole(state, level, args) {
+    if (state.consoleBytes >= DEBUG_CONSOLE_CAP) {
+      state.truncatedConsole = true;
+      return;
+    }
+    const previews = [];
+    const list = args || [];
+    for (let index = 0; index < list.length && index < 8; index++) {
+      previews.push(exporterConsolePreview(list[index]));
+    }
+    let stack = "";
+    try {
+      stack = String(new Error().stack || "").slice(0, DEBUG_LINE_CAP);
+    } catch (error) {
+      stack = "";
+    }
+    const entry = { level: level, time: Date.now(), args: previews, stack: stack };
+    let size = 0;
+    try {
+      size = JSON.stringify(entry).length;
+    } catch (error) {
+      size = DEBUG_LINE_CAP;
+    }
+    if (state.consoleBytes + size > DEBUG_CONSOLE_CAP) {
+      state.truncatedConsole = true;
+      return;
+    }
+    state.consoleEntries.push(entry);
+    state.consoleBytes += size;
+  }
+
+  function exporterRememberRequest(state, entry) {
+    state.seenRecords += 1;
+    entry.call = state.seenRecords;
+    if (state.records.length < DEBUG_RECORD_CAP) {
+      state.records.push(entry);
+      return;
+    }
+    if (state.tail.length < DEBUG_RECORD_CAP) {
+      state.tail.push(entry);
+      return;
+    }
+    state.tail.shift();
+    state.tail.push(entry);
+    state.truncatedRecords += 1;
+  }
+
+  function exporterDebugWorkerSource() {
+    const sessionBytes = { total: 0 };
+    const fileCap = 16 * 1024 * 1024;
+    self.onmessage = (event) => {
+      const message = event.data || {};
+      const finish = (result) => self.postMessage(result);
+      if (message.type === "write") {
+        writeBody(message).then(finish, (error) => finish({ id: message.id, ok: false, reason: String(error) }));
+      } else if (message.type === "read") {
+        readBody(message).then(finish, (error) => finish({ id: message.id, ok: false, reason: String(error) }));
+      } else if (message.type === "delete") {
+        deleteSession(message).then(finish, (error) => finish({ id: message.id, ok: false, reason: String(error) }));
+      }
+    };
+
+    async function writeBody(message) {
+      if (sessionBytes.total > fileCap) return { id: message.id, ok: false, reason: "file-cap" };
+      if (navigator.storage && navigator.storage.estimate) {
+        const estimate = await navigator.storage.estimate();
+        if (estimate && estimate.quota && estimate.usage > estimate.quota * 0.9) {
+          return { id: message.id, ok: false, reason: "quota" };
+        }
+      }
+      const root = await navigator.storage.getDirectory();
+      const directory = await root.getDirectoryHandle(message.session, { create: true });
+      const handle = await directory.getFileHandle(message.name, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(message.text);
+      await writable.close();
+      sessionBytes.total += String(message.text || "").length;
+      return { id: message.id, ok: true, where: "file" };
+    }
+
+    async function readBody(message) {
+      const root = await navigator.storage.getDirectory();
+      const directory = await root.getDirectoryHandle(message.session);
+      const handle = await directory.getFileHandle(message.name);
+      const file = await handle.getFile();
+      return { id: message.id, ok: true, text: await file.text() };
+    }
+
+    async function deleteSession(message) {
+      const root = await navigator.storage.getDirectory();
+      await root.removeEntry(message.session, { recursive: true });
+      return { id: message.id, ok: true };
+    }
+  }
+
+  function exporterCopyNetworkLog(entries, raw) {
+    if (raw) return entries;
+    return entries.map((entry) => {
+      if (!entry || entry.kind === "gap" || !entry.url) return entry;
+      return Object.assign({}, entry, { url: exporterRedactUrl(entry.url) });
+    });
+  }
+
+  function exporterCopyBodies(bodies, raw) {
+    if (raw) return bodies;
+    return bodies.map((record) => {
+      if (!record || typeof record.text !== "string" || !record.text) return record;
+      return Object.assign({}, record, {
+        text: exporterRedactBodyText(record.text, record.contentType || "application/json"),
+      });
+    });
+  }
+
+  function exporterCopyConsole(entries, raw) {
+    if (raw) return entries;
+    return entries.map((entry) => {
+      if (!entry) return entry;
+      const next = Object.assign({}, entry);
+      if (typeof next.stack === "string") next.stack = exporterRedactSecretsInText(next.stack);
+      next.args = (entry.args || []).map((arg) => {
+        if (typeof arg === "string") return exporterRedactSecretsInText(arg);
+        if (!arg || typeof arg !== "object") return arg;
+        const copy = Object.assign({}, arg);
+        if (typeof copy.message === "string") copy.message = exporterRedactSecretsInText(copy.message);
+        if (typeof copy.stack === "string") copy.stack = exporterRedactSecretsInText(copy.stack);
+        return copy;
+      });
+      return next;
+    });
+  }
+
+  function exporterInstallPageDebug() {
+    if (window.__exporterNet) return;
+    const state = {
+      records: [],
+      bodies: [],
+      ramBytes: 0,
+      fileBytes: 0,
+      consoleEntries: [],
+      consoleBytes: 0,
+      truncatedRecords: 0,
+      truncatedConsole: false,
+      tail: [],
+      seenRecords: 0,
+      worker: null,
+      session: "exporter-debug-" + Date.now() + "-" + Math.random().toString(36).slice(2),
+      nextBodyId: 1,
+      nextCallId: 1,
+      pending: new Map(),
+      insideConsole: false,
+    };
+    window.__exporterNet = state.records;
+    window.__exporterNetTail = state.tail;
+    window.__exporterConsole = state.consoleEntries;
+    window.__exporterDebugState = state;
+
+    try {
+      const source = "(" + exporterDebugWorkerSource.toString() + ")();";
+      const blob = new Blob([source], { type: "text/javascript" });
+      state.worker = new Worker(URL.createObjectURL(blob));
+      state.worker.onmessage = (event) => {
+        const result = event.data || {};
+        const resolve = state.pending.get(result.id);
+        if (!resolve) return;
+        state.pending.delete(result.id);
+        resolve(result);
+      };
+      state.worker.onerror = () => {
+        state.worker = null;
+      };
+    } catch (error) {
+      state.worker = null;
+    }
+
+    window.addEventListener("pagehide", () => {
+      if (!state.worker) return;
+      try {
+        state.worker.postMessage({ type: "delete", session: state.session, id: -1 });
+      } catch (error) {
+        // The tab is going away. A leaked directory is bounded by the file cap.
+      }
+    });
+
+    const levels = ["log", "info", "warn", "error", "debug"];
+    for (let index = 0; index < levels.length; index++) {
+      const level = levels[index];
+      const original = console[level];
+      if (typeof original !== "function") continue;
+      console[level] = function () {
+        if (!state.insideConsole) {
+          state.insideConsole = true;
+          try {
+            exporterPushConsole(state, level, arguments);
+          } catch (error) {
+            // A console hook must never break the page log.
+          }
+          state.insideConsole = false;
+        }
+        return original.apply(console, arguments);
+      };
+    }
+    window.addEventListener("error", (event) => {
+      exporterPushConsole(state, "onerror", [event.message, event.error || ""]);
+    });
+    window.addEventListener("unhandledrejection", (event) => {
+      exporterPushConsole(state, "unhandledrejection", [event.reason]);
+    });
+
+    window.__exporterCollectBodies = async function () {
+      const collected = [];
+      for (let index = 0; index < state.bodies.length; index++) {
+        const record = state.bodies[index];
+        if (record.where === "file") {
+          const result = await exporterWorkerCall(state, {
+            type: "read",
+            session: state.session,
+            name: record.id + ".txt",
+          });
+          collected.push({
+            id: record.id,
+            where: result && result.ok ? "file" : "missing",
+            reason: result && result.ok ? record.reason : ((result && result.reason) || "missing"),
+            bytes: record.bytes,
+            text: result && result.ok ? result.text : "",
+            contentType: record.contentType || "",
+          });
+        } else {
+          collected.push({
+            id: record.id,
+            where: record.where,
+            reason: record.reason || "",
+            bytes: record.bytes,
+            text: record.text || "",
+            contentType: record.contentType || "",
+          });
+        }
+      }
+      return {
+        bodies: collected,
+        truncatedRecords: state.truncatedRecords,
+        truncatedConsole: state.truncatedConsole,
+        worker: state.worker ? "up" : "unavailable",
+      };
+    };
+
+    const originalFetch = window.fetch;
+    if (typeof originalFetch !== "function") return;
+    window.fetch = function (input, init) {
+      const started = Date.now();
+      const rawUrl = typeof input === "string" ? input : (input && input.url) || "";
+      const method = (init && init.method) || (input && input.method) || "GET";
+      if (String(rawUrl).indexOf("blob:") === 0) {
+        return originalFetch.apply(this, arguments);
+      }
+      const entry = {
+        kind: "fetch",
+        url: String(rawUrl),
+        method: String(method),
+        started: started,
+      };
+      exporterRememberRequest(state, entry);
+      let pending;
+      try {
+        pending = originalFetch.apply(this, arguments);
+      } catch (error) {
+        entry.body = "tap-failed";
+        entry.reason = String(error);
+        entry.ms = Date.now() - started;
+        throw error;
+      }
+      return pending.then((response) => {
+        entry.status = response.status;
+        entry.ok = response.ok;
+        entry.ms = Date.now() - started;
+        entry.contentType = response.headers.get("content-type") || "";
+        return exporterMaybeCapture(state, response, entry).catch((error) => {
+          entry.body = "tap-failed";
+          entry.reason = String(error);
+          if (!response.bodyUsed) return response;
+          return new Response("", { status: response.status, statusText: response.statusText });
+        });
+      }, (error) => {
+        entry.error = String(error);
+        entry.ms = Date.now() - started;
+        throw error;
+      });
+    };
+  }
+
   const installPageNetworkLog = () => {
     if (window.__exporterNetInstalled) return;
     window.__exporterNetInstalled = true;
     const hook = document.createElement("script");
-    hook.textContent = `(function () {
-      if (window.__exporterNet) return;
-      var records = [];
-      window.__exporterNet = records;
-      var remember = function (entry) {
-        records.push(entry);
-        if (records.length > 60) records.shift();
-      };
-      var originalFetch = window.fetch;
-      if (typeof originalFetch === "function") {
-        window.fetch = function (input, init) {
-          var started = Date.now();
-          var url = typeof input === "string" ? input : (input && input.url) || "";
-          var method = (init && init.method) || (input && input.method) || "GET";
-          var entry = { kind: "fetch", url: String(url), method: String(method), started: started };
-          remember(entry);
-          return originalFetch.apply(this, arguments).then(function (response) {
-            entry.status = response.status;
-            entry.ok = response.ok;
-            entry.ms = Date.now() - started;
-            return response;
-          }, function (error) {
-            entry.error = String(error);
-            throw error;
-          });
-        };
-      }
-    })();`;
+    const builders = [
+      exporterRedactToken,
+      exporterKeyIsSecret,
+      exporterRedactSecretsInText,
+      exporterRedactJsonValue,
+      exporterRedactBodyText,
+      exporterRedactUrl,
+      exporterRedactStoredValue,
+      exporterClassifyBody,
+      exporterConcatBytes,
+      exporterReadOwnedBody,
+      exporterResponseInit,
+      exporterReplacementResponse,
+      exporterRememberBody,
+      exporterWorkerCall,
+      exporterMaybeCapture,
+      exporterConsolePreview,
+      exporterPushConsole,
+      exporterRememberRequest,
+      exporterDebugWorkerSource,
+      exporterInstallPageDebug,
+    ];
+    const source = builders.map((builder) => builder.toString()).join("\n");
+    hook.textContent = "var DEBUG_BODY_CAP=" + DEBUG_BODY_CAP
+      + ",DEBUG_HARD_CAP=" + DEBUG_HARD_CAP
+      + ",DEBUG_STALL_MS=" + DEBUG_STALL_MS
+      + ",DEBUG_RAM_CAP=" + DEBUG_RAM_CAP
+      + ",DEBUG_FILE_CAP=" + DEBUG_FILE_CAP
+      + ",DEBUG_CONSOLE_CAP=" + DEBUG_CONSOLE_CAP
+      + ",DEBUG_LINE_CAP=" + DEBUG_LINE_CAP
+      + ",DEBUG_RECORD_CAP=" + DEBUG_RECORD_CAP
+      + ";\n"
+      + source
+      + "\nexporterInstallPageDebug();";
     const parent = document.documentElement || document.head || document.body;
     if (!parent) return;
     parent.appendChild(hook);
@@ -97,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.22";
+  const EXPORTER_VERSION = "3.3.25";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -197,6 +834,13 @@
           `Vertical position set to ${finalVal}px. Please refresh to apply.`
         );
     }
+  });
+
+  GM_registerMenuCommand("Save debug archive", () => {
+    ChatExporter.downloadDebugArchive(false);
+  });
+  GM_registerMenuCommand("Save raw debug archive", () => {
+    ChatExporter.downloadDebugArchive(true);
   });
 
   // --- 3. Dynamic Style Calculation ---
@@ -789,6 +1433,92 @@
   };
 
   // --- Core Export Logic ---
+  function exporterBuildZip(files) {
+    const table = new Uint32Array(256);
+    for (let index = 0; index < 256; index++) {
+      let value = index;
+      for (let bit = 0; bit < 8; bit++) {
+        if (value & 1) value = (value >>> 1) ^ 0xedb88320;
+        else value = value >>> 1;
+      }
+      table[index] = value >>> 0;
+    }
+    const crc32 = (bytes) => {
+      let crc = 0xffffffff;
+      for (let index = 0; index < bytes.length; index++) {
+        crc = (crc >>> 8) ^ table[(crc ^ bytes[index]) & 0xff];
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    };
+    const encoder = new TextEncoder();
+    const locals = [];
+    const centrals = [];
+    let offset = 0;
+    for (const file of files) {
+      const nameBytes = encoder.encode(file.name);
+      const dataBytes = encoder.encode(file.text);
+      const crc = crc32(dataBytes);
+      const local = new Uint8Array(30 + nameBytes.length + dataBytes.length);
+      const localView = new DataView(local.buffer);
+      localView.setUint32(0, 0x04034b50, true);
+      localView.setUint16(4, 20, true);
+      localView.setUint16(6, 0x0800, true);
+      localView.setUint16(8, 0, true);
+      localView.setUint16(10, 0, true);
+      localView.setUint16(12, 0, true);
+      localView.setUint32(14, crc, true);
+      localView.setUint32(18, dataBytes.length, true);
+      localView.setUint32(22, dataBytes.length, true);
+      localView.setUint16(26, nameBytes.length, true);
+      localView.setUint16(28, 0, true);
+      local.set(nameBytes, 30);
+      local.set(dataBytes, 30 + nameBytes.length);
+      locals.push(local);
+      const central = new Uint8Array(46 + nameBytes.length);
+      const centralView = new DataView(central.buffer);
+      centralView.setUint32(0, 0x02014b50, true);
+      centralView.setUint16(4, 20, true);
+      centralView.setUint16(6, 20, true);
+      centralView.setUint16(8, 0x0800, true);
+      centralView.setUint16(10, 0, true);
+      centralView.setUint16(12, 0, true);
+      centralView.setUint16(14, 0, true);
+      centralView.setUint32(16, crc, true);
+      centralView.setUint32(20, dataBytes.length, true);
+      centralView.setUint32(24, dataBytes.length, true);
+      centralView.setUint16(28, nameBytes.length, true);
+      centralView.setUint16(30, 0, true);
+      centralView.setUint16(32, 0, true);
+      centralView.setUint16(34, 0, true);
+      centralView.setUint16(36, 0, true);
+      centralView.setUint32(38, 0, true);
+      centralView.setUint32(42, offset, true);
+      central.set(nameBytes, 46);
+      centrals.push(central);
+      offset += local.length;
+    }
+    const centralSize = centrals.reduce((sum, part) => sum + part.length, 0);
+    const end = new Uint8Array(22);
+    const endView = new DataView(end.buffer);
+    endView.setUint32(0, 0x06054b50, true);
+    endView.setUint16(4, 0, true);
+    endView.setUint16(6, 0, true);
+    endView.setUint16(8, files.length, true);
+    endView.setUint16(10, files.length, true);
+    endView.setUint32(12, centralSize, true);
+    endView.setUint32(16, offset, true);
+    endView.setUint16(20, 0, true);
+    const parts = locals.concat(centrals, [end]);
+    const total = parts.reduce((sum, part) => sum + part.length, 0);
+    const zipBytes = new Uint8Array(total);
+    let cursor = 0;
+    for (const part of parts) {
+      zipBytes.set(part, cursor);
+      cursor += part.length;
+    }
+    return zipBytes;
+  }
+
   const ChatExporter = {
     _currentChatData: null, // Store the last extracted chat data
     _selectedMessageIds: new Set(), // Store IDs of selected messages for export
@@ -1541,9 +2271,22 @@
 
     pageNetworkRecords() {
       const pageWindow = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
-      const records = pageWindow.__exporterNet;
-      if (!Array.isArray(records)) return [];
-      return records;
+      const head = Array.isArray(pageWindow.__exporterNet) ? pageWindow.__exporterNet : [];
+      const tail = Array.isArray(pageWindow.__exporterNetTail) ? pageWindow.__exporterNetTail : [];
+      return head.concat(tail);
+    },
+
+    pageNetworkLog() {
+      const pageWindow = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+      const head = Array.isArray(pageWindow.__exporterNet) ? pageWindow.__exporterNet : [];
+      const tail = Array.isArray(pageWindow.__exporterNetTail) ? pageWindow.__exporterNetTail : [];
+      const dropped = pageWindow.__exporterDebugState ? pageWindow.__exporterDebugState.truncatedRecords || 0 : 0;
+      if (!dropped || !tail.length) return head.concat(tail);
+      return head.concat([{
+        kind: "gap",
+        dropped: dropped,
+        note: "Requests between the first 3000 and the latest 3000 were not kept.",
+      }], tail);
     },
 
     crc32(bytes) {
@@ -1571,109 +2314,167 @@
     })(),
 
     storeZip(files) {
-      const encoder = new TextEncoder();
-      const locals = [];
-      const centrals = [];
-      let offset = 0;
-      for (const file of files) {
-        const nameBytes = encoder.encode(file.name);
-        const dataBytes = encoder.encode(file.text);
-        const crc = this.crc32(dataBytes);
-        const local = new Uint8Array(30 + nameBytes.length + dataBytes.length);
-        const localView = new DataView(local.buffer);
-        localView.setUint32(0, 0x04034b50, true);
-        localView.setUint16(4, 20, true);
-        localView.setUint16(6, 0x0800, true);
-        localView.setUint16(8, 0, true);
-        localView.setUint16(10, 0, true);
-        localView.setUint16(12, 0, true);
-        localView.setUint32(14, crc, true);
-        localView.setUint32(18, dataBytes.length, true);
-        localView.setUint32(22, dataBytes.length, true);
-        localView.setUint16(26, nameBytes.length, true);
-        localView.setUint16(28, 0, true);
-        local.set(nameBytes, 30);
-        local.set(dataBytes, 30 + nameBytes.length);
-        locals.push(local);
-
-        const central = new Uint8Array(46 + nameBytes.length);
-        const centralView = new DataView(central.buffer);
-        centralView.setUint32(0, 0x02014b50, true);
-        centralView.setUint16(4, 20, true);
-        centralView.setUint16(6, 20, true);
-        centralView.setUint16(8, 0x0800, true);
-        centralView.setUint16(10, 0, true);
-        centralView.setUint16(12, 0, true);
-        centralView.setUint16(14, 0, true);
-        centralView.setUint32(16, crc, true);
-        centralView.setUint32(20, dataBytes.length, true);
-        centralView.setUint32(24, dataBytes.length, true);
-        centralView.setUint16(28, nameBytes.length, true);
-        centralView.setUint16(30, 0, true);
-        centralView.setUint16(32, 0, true);
-        centralView.setUint16(34, 0, true);
-        centralView.setUint16(36, 0, true);
-        centralView.setUint32(38, 0, true);
-        centralView.setUint32(42, offset, true);
-        central.set(nameBytes, 46);
-        centrals.push(central);
-        offset += local.length;
-      }
-
-      const centralSize = centrals.reduce((sum, part) => sum + part.length, 0);
-      const end = new Uint8Array(22);
-      const endView = new DataView(end.buffer);
-      endView.setUint32(0, 0x06054b50, true);
-      endView.setUint16(4, 0, true);
-      endView.setUint16(6, 0, true);
-      endView.setUint16(8, files.length, true);
-      endView.setUint16(10, files.length, true);
-      endView.setUint32(12, centralSize, true);
-      endView.setUint32(16, offset, true);
-      endView.setUint16(20, 0, true);
-
-      const parts = locals.concat(centrals, [end]);
-      const total = parts.reduce((sum, part) => sum + part.length, 0);
-      const zipBytes = new Uint8Array(total);
-      let cursor = 0;
-      for (const part of parts) {
-        zipBytes.set(part, cursor);
-        cursor += part.length;
-      }
-      return zipBytes;
+      return exporterBuildZip(files);
     },
 
-    async downloadDebugArchive() {
+    _lastError: "",
+
+    debugPageWindow() {
+      return typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+    },
+
+    triggerDebugDownload(bytes, name, type) {
+      const blob = new Blob([bytes], { type: type || "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = name;
+      (document.body || document.documentElement).appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    },
+
+    zipInWorker(files) {
+      return new Promise((resolve, reject) => {
+        let worker;
+        try {
+          const source = "self.onmessage=function(event){var build="
+            + exporterBuildZip.toString()
+            + ";self.postMessage(build(event.data));};";
+          const blob = new Blob([source], { type: "text/javascript" });
+          worker = new Worker(URL.createObjectURL(blob));
+        } catch (error) {
+          reject(error);
+          return;
+        }
+        const timer = setTimeout(() => {
+          worker.terminate();
+          reject(new Error("zip-worker-timeout"));
+        }, 8000);
+        worker.onmessage = (event) => {
+          clearTimeout(timer);
+          worker.terminate();
+          resolve(event.data);
+        };
+        worker.onerror = (event) => {
+          clearTimeout(timer);
+          worker.terminate();
+          reject(new Error((event && event.message) || "zip-worker-error"));
+        };
+        try {
+          worker.postMessage(files);
+        } catch (error) {
+          clearTimeout(timer);
+          worker.terminate();
+          reject(error);
+        }
+      });
+    },
+
+    async saveDebugLadder(files, stamp, raw) {
+      const base = (raw ? "chat-debug-raw-" : "chat-debug-") + stamp;
+      try {
+        const zipBytes = await this.zipInWorker(files);
+        this.triggerDebugDownload(zipBytes, base + ".zip", "application/zip");
+        return "full";
+      } catch (error) {
+        this._lastError = String(error);
+      }
+      try {
+        const withoutBodies = files.filter((file) => file.name !== "bodies.json");
+        this.triggerDebugDownload(
+          exporterBuildZip(withoutBodies),
+          base + ".zip",
+          "application/zip"
+        );
+        return "no-bodies";
+      } catch (error) {
+        this._lastError = String(error);
+      }
+      const meta = files.find((file) => file.name === "meta.json");
+      const consoleFile = files.find((file) => file.name === "console.json");
+      if (meta) {
+        this.triggerDebugDownload(meta.text, base + "-meta.json", "application/json");
+      }
+      if (consoleFile) {
+        this.triggerDebugDownload(
+          consoleFile.text,
+          base + "-console.json",
+          "application/json"
+        );
+      }
+      if (!meta && !consoleFile) throw new Error(this._lastError || "debug-download-failed");
+      return "text";
+    },
+
+    async downloadDebugArchive(raw) {
       const button = document.getElementById("export-debug-btn");
+      const menuButton = document.getElementById("export-debug-menu-btn");
       if (button) {
         button.disabled = true;
         button.textContent = "Saving…";
       }
+      if (menuButton) menuButton.disabled = true;
       try {
         const deadline = Date.now() + 1500;
         while (Date.now() < deadline) {
           const pending = this.pageNetworkRecords().some(
-            (entry) => entry.status === undefined && !entry.error
+            (entry) => entry.status === undefined && !entry.error && !entry.body
           );
           if (!pending) break;
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
+        const pageWindow = this.debugPageWindow();
+        let bodyReport = {
+          bodies: [],
+          truncatedRecords: 0,
+          truncatedConsole: false,
+          worker: "unknown",
+        };
+        if (typeof pageWindow.__exporterCollectBodies === "function") {
+          const collected = await Promise.race([
+            pageWindow.__exporterCollectBodies(),
+            new Promise((resolve) => setTimeout(() => resolve(null), 2000)),
+          ]);
+          if (collected) bodyReport = collected;
+        }
+        if (!bodyReport.bodies.length && pageWindow.__exporterDebugState) {
+          bodyReport.bodies = pageWindow.__exporterDebugState.bodies || [];
+          bodyReport.truncatedRecords = pageWindow.__exporterDebugState.truncatedRecords || 0;
+          bodyReport.truncatedConsole = pageWindow.__exporterDebugState.truncatedConsole || false;
+          bodyReport.worker = pageWindow.__exporterDebugState.worker ? "up" : "unavailable";
+        }
+        const keepRaw = raw === true;
         const storage = {};
         for (let index = 0; index < localStorage.length; index++) {
           const key = localStorage.key(index);
-          storage[key] = localStorage.getItem(key);
+          const value = localStorage.getItem(key);
+          storage[key] = keepRaw ? value : exporterRedactStoredValue(key, value);
         }
         const session = {};
         for (let index = 0; index < sessionStorage.length; index++) {
           const key = sessionStorage.key(index);
-          session[key] = sessionStorage.getItem(key);
+          const value = sessionStorage.getItem(key);
+          session[key] = keepRaw ? value : exporterRedactStoredValue(key, value);
         }
+        const cookie = keepRaw
+          ? String(document.cookie || "")
+          : String(document.cookie || "").split("; ").filter(Boolean).map((part) => {
+            const splitAt = part.indexOf("=");
+            if (splitAt === -1) return part;
+            return part.slice(0, splitAt) + "=" + exporterRedactToken(part.slice(splitAt + 1));
+          }).join("; ");
         const resources = performance.getEntriesByType("resource").map((entry) => ({
-          name: entry.name,
+          name: keepRaw ? entry.name : exporterRedactUrl(entry.name),
           type: entry.initiatorType,
           duration: entry.duration,
           transferSize: entry.transferSize,
         }));
+        const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
+        const consoleEntries = Array.isArray(pageWindow.__exporterConsole) ? pageWindow.__exporterConsole : [];
+        const pageHtml = document.documentElement.outerHTML;
+        const pageText = document.body ? document.body.innerText : "";
         const files = [
           {
             name: "meta.json",
@@ -1686,38 +2487,63 @@
                 exporter: EXPORTER_VERSION,
                 platform: CURRENT_PLATFORM,
                 kimiProbe: this._kimiLastProbe || null,
+                raw: keepRaw,
+                viewport: {
+                  width: window.innerWidth,
+                  height: window.innerHeight,
+                  devicePixelRatio: window.devicePixelRatio,
+                },
+                visibility: document.visibilityState,
+                language: navigator.language,
+                languages: navigator.languages,
+                hardwareConcurrency: navigator.hardwareConcurrency,
+                deviceMemory: navigator.deviceMemory,
+                connection: connection ? {
+                  effectiveType: connection.effectiveType,
+                  downlink: connection.downlink,
+                  rtt: connection.rtt,
+                  saveData: connection.saveData,
+                } : null,
+                referrer: document.referrer,
+                historyLength: history.length,
+                readyState: document.readyState,
+                exporterLastError: this._lastError || "",
+                consoleTruncated: bodyReport.truncatedConsole,
+                networkTruncated: bodyReport.truncatedRecords,
+                bodyWorker: bodyReport.worker,
+                bodyPolicy: {
+                  streams: "left-unread",
+                  maxStoredBytes: DEBUG_BODY_CAP,
+                  hardCapBytes: DEBUG_HARD_CAP,
+                  redacted: keepRaw ? [] : ["storage", "bodies", "urls", "cookies", "bearer", "jwt"],
+                },
               },
               null,
               2
             ),
           },
-          { name: "page.html", text: document.documentElement.outerHTML },
-          { name: "page.txt", text: document.body ? document.body.innerText : "" },
+          { name: "page.html", text: keepRaw ? pageHtml : exporterRedactSecretsInText(pageHtml) },
+          { name: "page.txt", text: keepRaw ? pageText : exporterRedactSecretsInText(pageText) },
           {
             name: "storage.json",
-            text: JSON.stringify({ localStorage: storage, sessionStorage: session, cookie: document.cookie }, null, 2),
+            text: JSON.stringify({ localStorage: storage, sessionStorage: session, cookie: cookie }, null, 2),
           },
-          { name: "network.json", text: JSON.stringify(this.pageNetworkRecords(), null, 2) },
+          { name: "network.json", text: JSON.stringify(exporterCopyNetworkLog(this.pageNetworkLog(), keepRaw), null, 2) },
           { name: "resources.json", text: JSON.stringify(resources, null, 2) },
+          { name: "console.json", text: JSON.stringify(exporterCopyConsole(consoleEntries, keepRaw), null, 2) },
+          { name: "bodies.json", text: JSON.stringify(exporterCopyBodies(bodyReport.bodies, keepRaw), null, 2) },
         ];
-        const zipBytes = this.storeZip(files);
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-        const blob = new Blob([zipBytes], { type: "application/zip" });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = "chat-debug-" + stamp + ".zip";
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        await this.saveDebugLadder(files, stamp, keepRaw);
       } catch (error) {
+        this._lastError = String(error);
         alert("Debug zip failed: " + error);
       } finally {
         if (button) {
           button.disabled = false;
           button.textContent = "Debug";
         }
+        if (menuButton) menuButton.disabled = false;
       }
     },
 
@@ -4772,16 +5598,90 @@
       });
       container.appendChild(settingsButton);
 
+      const debugWrap = document.createElement("span");
+      debugWrap.id = "export-debug-wrap";
+      Utils.applyStyles(debugWrap, {
+        position: "relative",
+        display: "inline-flex",
+        alignItems: "stretch",
+        marginLeft: "8px",
+      });
+
       const debugButton = document.createElement("button");
       debugButton.id = "export-debug-btn";
       debugButton.textContent = "Debug";
-      debugButton.title = "Save a zip of this page, storage, and the network calls made since the page loaded.";
+      debugButton.title = "Save a zip of this page, the console, storage, and capped response bodies. Tokens are masked. Streams are not read.";
       Utils.applyStyles(debugButton, {
         ...BUTTON_BASE_PROPS,
-        ...BUTTON_SPACING_PROPS,
+        borderRadius: "6px 0 0 6px",
       });
-      debugButton.onclick = () => ChatExporter.downloadDebugArchive();
-      container.appendChild(debugButton);
+      debugButton.onclick = () => ChatExporter.downloadDebugArchive(false);
+
+      const debugMenuButton = document.createElement("button");
+      debugMenuButton.id = "export-debug-menu-btn";
+      debugMenuButton.textContent = "▾";
+      debugMenuButton.title = "Raw debug keeps cookies and tokens as they are.";
+      debugMenuButton.setAttribute("aria-label", "Raw debug");
+      debugMenuButton.setAttribute("aria-expanded", "false");
+      Utils.applyStyles(debugMenuButton, {
+        ...BUTTON_BASE_PROPS,
+        padding: "0 8px",
+        borderRadius: "0 6px 6px 0",
+        borderLeft: "1px solid rgba(255,255,255,0.35)",
+      });
+
+      const debugMenu = document.createElement("div");
+      debugMenu.id = "export-debug-menu";
+      debugMenu.hidden = true;
+      Utils.applyStyles(debugMenu, {
+        position: "absolute",
+        right: "0",
+        bottom: "100%",
+        marginBottom: "4px",
+        backgroundColor: "#ffffff",
+        border: "1px solid #ddd",
+        borderRadius: "6px",
+        boxShadow: "0 2px 8px rgba(0,0,0,0.2)",
+        zIndex: "10000",
+        minWidth: "140px",
+      });
+
+      const rawDebugButton = document.createElement("button");
+      rawDebugButton.id = "export-debug-raw-btn";
+      rawDebugButton.type = "button";
+      rawDebugButton.textContent = "Raw debug";
+      rawDebugButton.title = "Same zip, with cookies and tokens left as they are.";
+      Utils.applyStyles(rawDebugButton, {
+        ...BUTTON_BASE_PROPS,
+        width: "100%",
+        borderRadius: "6px",
+        backgroundColor: "#ffffff",
+        color: "#222222",
+        justifyContent: "flex-start",
+        padding: "0 12px",
+      });
+      rawDebugButton.onclick = (event) => {
+        event.stopPropagation();
+        debugMenu.hidden = true;
+        debugMenuButton.setAttribute("aria-expanded", "false");
+        ChatExporter.downloadDebugArchive(true);
+      };
+      debugMenu.appendChild(rawDebugButton);
+
+      debugMenuButton.onclick = (event) => {
+        event.stopPropagation();
+        debugMenu.hidden = !debugMenu.hidden;
+        debugMenuButton.setAttribute("aria-expanded", debugMenu.hidden ? "false" : "true");
+      };
+      document.addEventListener("click", () => {
+        debugMenu.hidden = true;
+        debugMenuButton.setAttribute("aria-expanded", "false");
+      });
+
+      debugWrap.appendChild(debugButton);
+      debugWrap.appendChild(debugMenuButton);
+      debugWrap.appendChild(debugMenu);
+      container.appendChild(debugWrap);
 
       if (CURRENT_PLATFORM === KIMI) {
         container.querySelectorAll("button").forEach((button) => {
