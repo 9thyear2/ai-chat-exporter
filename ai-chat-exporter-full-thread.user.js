@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.43
+// @version      3.3.44
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.43";
+  const EXPORTER_VERSION = "3.3.44";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -3797,6 +3797,9 @@
           contentMarkdown: body,
           contentText: body,
           thinking: thinking,
+          modelMode: author === "ai"
+            ? (resp.model || (resp.requestMetadata && resp.requestMetadata.model) || "")
+            : "",
           uploads: this.grokUploadList(resp),
           partial: !!resp.partial,
           parentResponseId: resp.parentResponseId || "",
@@ -5356,10 +5359,14 @@
 
       const localTime = Utils.formatLocalTime(chatData.exportedAt);
 
+      const models = ChatExporter.grokModelsUsed(chatData);
+      const modelYaml = models.length
+        ? "models: [" + models.map((entry) => '"' + ChatExporter.grokModelLabel(entry).replace(/"/g, "") + '"').join(", ") + "]\n"
+        : "";
       const yaml = `---\ntitle: "${chatData.title.replaceAll(
         '"',
         '\\"'
-      )}"\ntags: [${chatData.tags.join(", ")}]\nauthor: ${
+      )}"\ntags: [${chatData.tags.join(", ")}]\n${modelYaml}author: ${
         chatData.author
       }\ncount: ${
         chatData.messageCount
@@ -5573,7 +5580,13 @@
           content: content,
         };
         if (msg.responseId) record.id = msg.responseId;
-        if (!isUser) record.model = model;
+        if (!isUser) {
+          const mode = msg.modelMode || "";
+          const entry = mode ? ChatExporter.grokModelCatalog().get(mode) : null;
+          record.model = mode || model;
+          if (entry && entry.name) record.modelName = entry.name;
+          if (entry && entry.version) record.modelVersion = entry.version;
+        }
         if (msg._interrupted) record.interrupted = true;
         const trace = !isUser && typeof msg.thinking === "string" ? msg.thinking.trim() : "";
         if (trace) record.thinking = trace;
@@ -5588,7 +5601,8 @@
           input: pendingUser,
           files: pendingFiles,
           outputs: [{
-            model: model,
+            model: record.model || model,
+            modelVersion: record.modelVersion || "",
             content: content,
             thinking: trace,
             interrupted: msg._interrupted === true,
@@ -5607,6 +5621,13 @@
           exportedAt: chatData.exportedAt.toISOString(),
           exporter: EXPORTER_VERSION,
           incomplete: chatData._incomplete === true,
+          models: ChatExporter.grokModelsUsed(chatData).map((entry) => ({
+            id: entry.id,
+            name: entry.name,
+            version: entry.version,
+            badge: entry.badge,
+            label: ChatExporter.grokModelLabel(entry),
+          })),
         },
         messages: messages,
         turns: turns,
@@ -5615,10 +5636,13 @@
         messages: messages.map((message) => {
           const answer = message.content || "";
           const trace = message.thinking || "";
-          return {
+          const row = {
             role: message.role,
             content: trace ? "<think>\n" + trace + "\n</think>\n\n" + answer : answer,
           };
+          if (message.role === "assistant" && message.model) row.model = message.model;
+          if (message.modelVersion) row.modelVersion = message.modelVersion;
+          return row;
         }),
       }) + "\n";
       const base = markdown.fileName.replace(/\.md$/i, "");
@@ -6181,6 +6205,59 @@
       const share = text.match(/\/share\/([^/?#]+)/i);
       if (share) return "share:" + share[1];
       return "";
+    },
+
+    grokModelCatalog() {
+      if (this._modelCatalog && this._modelCatalogAt && Date.now() - this._modelCatalogAt < 60000) {
+        return this._modelCatalog;
+      }
+      const catalog = new Map();
+      const text = document.documentElement ? document.documentElement.innerHTML : "";
+      const pattern = /\{"id":"(auto|fast|expert|heavy|build)","title":"([^"]*)","description":"([^"]*)","badgeText":"([^"]*)"/g;
+      let match = pattern.exec(text);
+      while (match) {
+        if (!catalog.has(match[1])) {
+          const description = match[3].replace(/\\u0026/g, "&").trim();
+          const versionMatch = description.match(/Grok\s+\d+(?:\.\d+)?(?:\s+\w+)?/);
+          catalog.set(match[1], {
+            id: match[1],
+            name: match[2],
+            description: description,
+            badge: match[4].trim(),
+            version: versionMatch ? versionMatch[0].trim() : "",
+          });
+        }
+        match = pattern.exec(text);
+      }
+      this._modelCatalog = catalog;
+      this._modelCatalogAt = Date.now();
+      return catalog;
+    },
+
+    grokModelLabel(entry) {
+      if (!entry) return "";
+      const name = entry.badge ? entry.name + " " + entry.badge : entry.name;
+      return entry.version ? name + " · " + entry.version : name;
+    },
+
+    grokModelsUsed(chatData) {
+      const catalog = this.grokModelCatalog();
+      const ids = [];
+      ((chatData && chatData.messages) || []).forEach((msg) => {
+        const id = msg && msg.modelMode;
+        if (id && ids.indexOf(id) < 0) ids.push(id);
+      });
+      if (!ids.length) {
+        const trigger = document.getElementById("model-select-trigger");
+        const label = trigger ? trigger.getAttribute("aria-label") || "" : "";
+        const selected = (label.match(/Model:\s*(.+)/) || [])[1];
+        if (selected) {
+          catalog.forEach((entry) => {
+            if (entry.name === selected.trim()) ids.push(entry.id);
+          });
+        }
+      }
+      return ids.map((id) => catalog.get(id) || { id: id, name: id, version: "", badge: "", description: "" });
     },
 
     priorMessageText(msg) {
