@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.45
+// @version      3.3.46
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.45";
+  const EXPORTER_VERSION = "3.3.46";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -2414,9 +2414,11 @@
         if (!isUser) chatIndex++;
       });
 
-      if (!messages.length) return null;
+      if (!messages.length) {
+        return this._claudeFullChatKey === this.claudeLocationKey() ? this._claudeFullChat : null;
+      }
       const parsed = Utils.parseChatTitleAndTags(chatTitle);
-      return {
+      return this.claudeRememberDom({
         _raw_title: chatTitle,
         _source: "dom",
         title: parsed.title || DEFAULT_CHAT_TITLE,
@@ -2427,7 +2429,298 @@
         exportedAt: new Date(),
         exporterVersion: EXPORTER_VERSION,
         threadUrl: Utils.getCleanUrl(),
+      });
+    },
+
+    claudeLocationKey() {
+      return location.pathname;
+    },
+
+    claudeChatId() {
+      const match = location.pathname.match(/\/(?:chat|share)\/([0-9a-f-]{36})/i);
+      return match ? match[1] : "";
+    },
+
+    claudeOrgId() {
+      try {
+        const history = JSON.parse(sessionStorage.getItem("history-organizations") || "null");
+        if (history && history.current) return history.current;
+      } catch (error) {}
+      try {
+        const stored = localStorage.getItem("spa:codeOnboardingNonRavenOrg") || "";
+        if (/^[0-9a-f-]{36}$/i.test(stored)) return stored;
+      } catch (error) {}
+      const html = document.documentElement ? document.documentElement.innerHTML : "";
+      const found = html.match(/\/api\/organizations\/([0-9a-f-]{36})\//i);
+      return found ? found[1] : "";
+    },
+
+    async claudeRequestJson(path) {
+      const response = await fetch(path, {
+        credentials: "include",
+        headers: { Accept: "application/json" },
+      });
+      if (!response.ok) return null;
+      const type = response.headers.get("content-type") || "";
+      if (type.indexOf("json") === -1) return null;
+      return response.json();
+    },
+
+    claudeMessageRecords(data) {
+      if (!data || typeof data !== "object") return [];
+      if (Array.isArray(data.chat_messages)) return data.chat_messages;
+      if (Array.isArray(data.messages)) return data.messages;
+      if (data.chat && Array.isArray(data.chat.chat_messages)) return data.chat.chat_messages;
+      if (data.conversation && Array.isArray(data.conversation.chat_messages)) return data.conversation.chat_messages;
+      return [];
+    },
+
+    claudeCurrentBranch(data, list) {
+      const byId = new Map();
+      list.forEach((item) => {
+        const id = item && (item.uuid || item.id || item.message_uuid);
+        if (id) byId.set(id, item);
+      });
+      const leaf = data.current_leaf_message_uuid || data.current_leaf || data.leaf_message_uuid || "";
+      if (!leaf || !byId.has(leaf)) return list;
+      const chain = [];
+      const guard = new Set();
+      let node = byId.get(leaf);
+      while (node) {
+        const id = node.uuid || node.id || node.message_uuid;
+        if (!id || guard.has(id)) break;
+        guard.add(id);
+        chain.push(node);
+        const parent = node.parent_message_uuid || node.parent_uuid || node.parentId || "";
+        node = parent ? byId.get(parent) : null;
+      }
+      return chain.reverse();
+    },
+
+    claudeParts(record) {
+      const texts = [];
+      const thoughts = [];
+      const pushText = (value) => {
+        const text = String(value || "").trim();
+        if (text) texts.push(text);
       };
+      const pushThought = (value) => {
+        const text = String(value || "").replace(/\s+/g, " ").trim();
+        if (text && thoughts.indexOf(text) < 0) thoughts.push(text);
+      };
+      const blocks = Array.isArray(record && record.content) ? record.content : [];
+      blocks.forEach((block) => {
+        if (!block) return;
+        if (typeof block === "string") {
+          pushText(block);
+          return;
+        }
+        const kind = String(block.type || "").toLowerCase();
+        if (kind === "thinking" || kind === "redacted_thinking" || kind === "reasoning") {
+          pushThought(block.thinking || block.text || block.reasoning);
+          return;
+        }
+        if (kind === "tool_use" || kind === "server_tool_use" || kind === "tool_result") {
+          pushThought(block.name || kind);
+          return;
+        }
+        if (typeof block.text === "string") pushText(block.text);
+      });
+      if (!texts.length && record && typeof record.text === "string") pushText(record.text);
+      return { text: texts.join("\n\n"), thinking: thoughts.join("\n\n") };
+    },
+
+    claudeChatFromApi(data) {
+      const records = this.claudeCurrentBranch(data, this.claudeMessageRecords(data));
+      if (!records.length) return null;
+      const messages = [];
+      let chatIndex = 1;
+      records.forEach((record) => {
+        const sender = String(record.sender || record.role || "").toLowerCase();
+        const author = sender === "human" || sender === "user" ? "user" : (sender === "assistant" ? "ai" : "");
+        if (!author) return;
+        const parts = this.claudeParts(record);
+        if (!parts.text && !parts.thinking) return;
+        const responseId = String(record.uuid || record.id || record.message_uuid || "");
+        const uploads = [];
+        []
+          .concat(record.attachments || [])
+          .concat(record.files || [])
+          .forEach((file) => {
+            if (!file) return;
+            const name = file.file_name || file.fileName || file.name || "";
+            if (!name) return;
+            uploads.push({
+              name: String(name),
+              size: Number(file.file_size || file.size || 0) || 0,
+              mediaType: String(file.file_type || file.fileType || file.media_type || ""),
+            });
+          });
+        messages.push({
+          id: author + "-" + chatIndex + "-" + (responseId || messages.length),
+          responseId: responseId,
+          author: author,
+          contentHtml: null,
+          contentMarkdown: parts.text,
+          contentText: parts.text,
+          thinking: author === "ai" ? parts.thinking : "",
+          modelMode: author === "ai" ? String(record.model || data.model || "") : "",
+          uploads: uploads,
+          timestamp: record.created_at ? new Date(record.created_at) : new Date(),
+          originalIndex: chatIndex,
+        });
+        if (author === "ai") chatIndex += 1;
+      });
+      if (!messages.length) return null;
+      const rawTitle = String(data.name || data.title || document.title || DEFAULT_CHAT_TITLE);
+      const chatTitle = rawTitle.replace(/\s[-|]\sClaude$/, "").trim();
+      const parsed = Utils.parseChatTitleAndTags(chatTitle);
+      const label = this.claudeModelLabel(document);
+      if (label) {
+        messages.forEach((msg) => {
+          if (msg.author === "ai") msg.modelMode = label;
+        });
+      }
+      return {
+        _raw_title: chatTitle,
+        _source: "api",
+        title: parsed.title || DEFAULT_CHAT_TITLE,
+        tags: parsed.tags,
+        author: CURRENT_PLATFORM,
+        messages: messages,
+        messageCount: messages.filter((message) => message.author === "user").length,
+        exportedAt: new Date(),
+        exporterVersion: EXPORTER_VERSION,
+        threadUrl: Utils.getCleanUrl(),
+      };
+    },
+
+    claudeSpliceWindow(stored, window) {
+      const keyOf = (msg) => msg.responseId || msg.author + ":" + String(msg.contentText || "").slice(0, 80);
+      const have = new Map();
+      (stored || []).forEach((msg, index) => have.set(keyOf(msg), index));
+      if (!stored || !stored.length) return (window || []).slice();
+      let first = -1;
+      let last = -1;
+      (window || []).forEach((msg, index) => {
+        if (!have.has(keyOf(msg))) return;
+        if (first < 0) first = index;
+        last = index;
+      });
+      if (first < 0) return stored.concat(window.filter((msg) => !have.has(keyOf(msg))));
+      const start = have.get(keyOf(window[first]));
+      const end = have.get(keyOf(window[last]));
+      const before = stored.slice(0, Math.min(start, end));
+      const after = stored.slice(Math.max(start, end) + 1);
+      const pieces = before
+        .concat(window.slice(0, first).filter((msg) => !have.has(keyOf(msg))))
+        .concat(window.slice(first, last + 1))
+        .concat(window.slice(last + 1).filter((msg) => !have.has(keyOf(msg))))
+        .concat(after);
+      const seen = new Set();
+      const out = [];
+      pieces.forEach((msg) => {
+        const key = keyOf(msg);
+        if (seen.has(key)) return;
+        seen.add(key);
+        out.push(msg);
+      });
+      return out;
+    },
+
+    claudeRememberDom(visible) {
+      const key = this.claudeLocationKey();
+      if (!visible) {
+        return this._claudeFullChatKey === key ? this._claudeFullChat : null;
+      }
+      if (this._claudeFullChat && this._claudeFullChatKey === key && this._claudeFullChat._source === "api") {
+        this.scheduleClaudeFullLoad();
+        return this._claudeFullChat;
+      }
+      const previous = this._claudeFullChatKey === key && this._claudeFullChat ? this._claudeFullChat.messages : [];
+      const messages = this.claudeSpliceWindow(previous, visible.messages);
+      this._claudeFullChat = Object.assign({}, visible, {
+        messages: messages,
+        messageCount: messages.filter((message) => message.author === "user").length,
+        _source: "dom",
+      });
+      this._claudeFullChatKey = key;
+      this.scheduleClaudeFullLoad();
+      return this._claudeFullChat;
+    },
+
+    claudeCacheCoversDom() {
+      if (!this._claudeFullChat || this._claudeFullChat._source !== "api") return false;
+      if (this._claudeFullChatKey !== this.claudeLocationKey()) return false;
+      const known = new Set(this._claudeFullChat.messages.map((msg) => msg.responseId).filter(Boolean));
+      const visibleIds = [...document.querySelectorAll(CLAUDE_MESSAGE_SELECTOR)]
+        .map((node) => this.claudeNodeId(node))
+        .filter(Boolean);
+      if (!visibleIds.length) return true;
+      const hits = visibleIds.filter((id) => known.has(id)).length;
+      if (!hits && known.size) return true;
+      return hits === visibleIds.length;
+    },
+
+    async fetchClaudeChatFromApi() {
+      const id = this.claudeChatId();
+      if (!id) return null;
+      if (/\/share\//.test(location.pathname)) {
+        const shared = await this.claudeRequestJson("/api/share/" + encodeURIComponent(id));
+        const built = shared && this.claudeChatFromApi(shared);
+        if (built) return built;
+      }
+      const org = this.claudeOrgId();
+      if (!org) return null;
+      const data = await this.claudeRequestJson(
+        "/api/organizations/" + encodeURIComponent(org) +
+        "/chat_conversations/" + encodeURIComponent(id) +
+        "?tree=True&rendering_mode=messages&render_all_tools=true"
+      );
+      return data ? this.claudeChatFromApi(data) : null;
+    },
+
+    _claudeFullChat: null,
+    _claudeFullChatKey: null,
+    _claudeLoadPromise: null,
+    _claudeLoadKey: null,
+    _claudeRefreshTimer: null,
+
+    scheduleClaudeFullLoad() {
+      if (CURRENT_PLATFORM !== CLAUDE) return;
+      if (this.claudeCacheCoversDom()) return;
+      clearTimeout(this._claudeRefreshTimer);
+      this._claudeRefreshTimer = setTimeout(() => {
+        this.ensureClaudeChat({ force: false });
+      }, 700);
+    },
+
+    async ensureClaudeChat({ force = false } = {}) {
+      const key = this.claudeLocationKey();
+      if (!force && this.claudeCacheCoversDom()) return this._claudeFullChat;
+      if (this._claudeLoadPromise && this._claudeLoadKey === key) return this._claudeLoadPromise;
+      const run = (async () => {
+        let data = null;
+        try {
+          data = await this.fetchClaudeChatFromApi();
+        } catch (error) {
+          console.warn("Claude full-thread API failed. Keeping the messages that scrolled into view.", error);
+        }
+        if (data && data.messages && data.messages.length) {
+          this._claudeFullChat = data;
+          this._claudeFullChatKey = key;
+          UIManager.generateOutlineContent();
+          if (UIManager.renderPriorExports) UIManager.renderPriorExports();
+        }
+        return this._claudeFullChatKey === key ? this._claudeFullChat : null;
+      })();
+      this._claudeLoadKey = key;
+      this._claudeLoadPromise = run;
+      try {
+        return await run;
+      } finally {
+        if (this._claudeLoadPromise === run) this._claudeLoadPromise = null;
+      }
     },
 
     /**
@@ -6495,6 +6788,7 @@
     chatForPriorMatch() {
       const usable = (chat) => chat && chat.messages && chat.messages.length;
       if (CURRENT_PLATFORM === GROK && usable(this._grokFullChat)) return this._grokFullChat;
+      if (CURRENT_PLATFORM === CLAUDE && usable(this._claudeFullChat)) return this._claudeFullChat;
       if (CURRENT_PLATFORM === OPEN_WEBUI && usable(this._openWebUIChat)) return this._openWebUIChat;
       if (usable(this._currentChatData)) return this._currentChatData;
       return null;
@@ -6645,6 +6939,23 @@
         if (loaded._incomplete) {
           alert(
             "A reply was still generating. The file has what is saved so far. Export again after that reply finishes if you need it whole."
+          );
+        }
+      }
+
+      if (CURRENT_PLATFORM === CLAUDE) {
+        let loaded = null;
+        try {
+          loaded = await ChatExporter.ensureClaudeChat({ force: true });
+        } catch (error) {
+          console.error("Could not load the Claude chat.", error);
+        }
+        if (loaded && loaded.messages && loaded.messages.length) {
+          ChatExporter._currentChatData = loaded;
+        }
+        if (!loaded || loaded._source !== "api") {
+          alert(
+            "Claude didn't return the full thread, so this file only has the messages that scrolled onto the screen. Scroll the chat once from top to bottom, then export again."
           );
         }
       }
@@ -7750,7 +8061,8 @@
           ChatExporter._currentChatData.messages.length ||
         ((CURRENT_PLATFORM === GROK ||
           CURRENT_PLATFORM === OPEN_WEBUI ||
-          CURRENT_PLATFORM === KIMI) &&
+          CURRENT_PLATFORM === KIMI ||
+          CURRENT_PLATFORM === CLAUDE) &&
           !ChatExporter.sameMessageBodies(
             freshChatData,
             ChatExporter._currentChatData
@@ -8711,6 +9023,18 @@
 
       if (CURRENT_PLATFORM === GROK) {
         ChatExporter.watchGrokMatches();
+      }
+
+      if (CURRENT_PLATFORM === CLAUDE) {
+        let lastClaudeKey = ChatExporter.claudeLocationKey();
+        setInterval(() => {
+          const nextKey = ChatExporter.claudeLocationKey();
+          if (nextKey === lastClaudeKey) return;
+          lastClaudeKey = nextKey;
+          ChatExporter._claudeFullChat = null;
+          ChatExporter._claudeFullChatKey = null;
+          ChatExporter.ensureClaudeChat({ force: true });
+        }, 1000);
       }
 
       if (CURRENT_PLATFORM === OPEN_WEBUI) {
