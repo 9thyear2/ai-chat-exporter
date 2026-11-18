@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.41
+// @version      3.3.42
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.41";
+  const EXPORTER_VERSION = "3.3.42";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -4110,9 +4110,8 @@
         if (!id) return;
         const md = item.querySelector(GROK_CONTENT_SELECTOR);
         const text = md ? (md.innerText || "").trim() : "";
-        if (!text) return;
         const prev = collected.get(id);
-        if (!prev || text.length > prev.length) collected.set(id, text);
+        if (prev === undefined || text.length > prev.length) collected.set(id, text);
       });
       return collected;
     },
@@ -4174,9 +4173,9 @@
         if (!msg || msg.author !== "ai" || !msg.responseId) continue;
         if (msg._interrupted) msg.partial = false;
         if (msg.partial) continue;
-        const domText = bubbles.get(msg.responseId);
+        const domText = bubbles.has(msg.responseId) ? bubbles.get(msg.responseId) || "" : null;
         const raw = typeof msg._apiMessage === "string" ? msg._apiMessage : "";
-        if (!domText) continue;
+        if (domText === null) continue;
         // A stopped reply can have thoughts and no answer. The bubble is the
         // whole of what was saved, so seeing it is the match.
         if (!raw) {
@@ -4190,6 +4189,7 @@
           });
           continue;
         }
+        if (!domText) continue;
         const prev = this._grokKeptBubbles.get(msg.responseId);
         const domLen = domText.length;
         if (prev && prev.domLen && domLen < prev.domLen - 40) continue;
