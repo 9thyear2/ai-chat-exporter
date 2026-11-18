@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.39
+// @version      3.3.40
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.39";
+  const EXPORTER_VERSION = "3.3.40";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -4599,7 +4599,10 @@
         this._grokFullChat = data;
         this._grokFullChatKey = key;
         this._grokCacheAt = Date.now();
-        if (changed) UIManager.generateOutlineContent();
+        if (changed) {
+          UIManager.generateOutlineContent();
+          if (UIManager.renderPriorExports) UIManager.renderPriorExports();
+        }
         return data;
       })();
 
@@ -5551,6 +5554,7 @@
           role: isUser ? "user" : "assistant",
           content: content,
         };
+        if (msg.responseId) record.id = msg.responseId;
         if (!isUser) record.model = model;
         if (msg._interrupted) record.interrupted = true;
         const trace = !isUser && typeof msg.thinking === "string" ? msg.thinking.trim() : "";
@@ -5581,6 +5585,7 @@
           platform: model,
           title: chatData.title,
           url: chatData.threadUrl,
+          conversationId: ChatExporter.conversationKey(chatData.threadUrl),
           exportedAt: chatData.exportedAt.toISOString(),
           exporter: EXPORTER_VERSION,
           incomplete: chatData._incomplete === true,
@@ -6151,6 +6156,163 @@
       });
     },
 
+    conversationKey(url) {
+      const text = String(url || "");
+      const privateId = text.match(/\/c\/([0-9a-f-]{36})/i);
+      if (privateId) return privateId[1].toLowerCase();
+      const share = text.match(/\/share\/([^/?#]+)/i);
+      if (share) return "share:" + share[1];
+      return "";
+    },
+
+    priorMessageText(msg) {
+      let text = String((msg && (msg.contentText || msg.content || msg.contentMarkdown)) || "");
+      const fileAt = text.search(/\n+\[file /);
+      if (fileAt >= 0) text = text.slice(0, fileAt);
+      return text.replace(/\s+/g, " ").trim();
+    },
+
+    priorTurns(messages) {
+      const turns = [];
+      let current = null;
+      (messages || []).forEach((msg) => {
+        const role = msg.role || (msg.author === "user" ? "user" : "assistant");
+        if (role === "user" || !current) {
+          if (role !== "user" && current) {
+            current.assistants.push(msg);
+            return;
+          }
+          if (current) turns.push(current);
+          current = { users: role === "user" ? [msg] : [], assistants: role === "user" ? [] : [msg] };
+          return;
+        }
+        current.assistants.push(msg);
+      });
+      if (current) turns.push(current);
+      return turns;
+    },
+
+    priorTurnKey(turn) {
+      return (turn.users || []).map((msg) => ChatExporter.priorMessageText(msg)).join("\n");
+    },
+
+    priorResponseId(msg) {
+      const value = msg && (msg.responseId || msg.id) || "";
+      return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+        ? value.toLowerCase()
+        : "";
+    },
+
+    liveFromPrior(record, index) {
+      const role = record.role || (record.author === "user" ? "user" : "assistant");
+      const author = role === "user" ? "user" : "ai";
+      const text = record.content || record.contentText || record.contentMarkdown || "";
+      return {
+        id: "prior-" + index + "-" + (ChatExporter.priorResponseId(record) || "row"),
+        responseId: ChatExporter.priorResponseId(record),
+        author: author,
+        contentHtml: null,
+        contentMarkdown: text,
+        contentText: text,
+        thinking: record.thinking || "",
+        uploads: [],
+        _prior: true,
+        timestamp: new Date(0),
+      };
+    },
+
+    // Line a prior export up in front of this chat. Questions are the key.
+    // A regenerated answer has different text and a different id, so it is
+    // not what decides the seam. The prior only extends the head.
+    lineUpPrior(currentMessages, priorMessages, currentUrl, priorUrl) {
+      const current = currentMessages || [];
+      const prior = priorMessages || [];
+      const none = { earlier: [], earlierCount: 0, shared: 0, status: "no shared questions", use: false };
+      if (!current.length || !prior.length) return none;
+      const currentIds = current.map((msg) => ChatExporter.priorResponseId(msg)).filter(Boolean);
+      const priorIds = prior.map((msg) => ChatExporter.priorResponseId(msg));
+      const priorIdAt = new Map();
+      priorIds.forEach((id, index) => {
+        if (id && !priorIdAt.has(id)) priorIdAt.set(id, index);
+      });
+      if (currentIds.length && priorIdAt.size) {
+        let shared = 0;
+        for (let index = 0; index < current.length; index++) {
+          const id = ChatExporter.priorResponseId(current[index]);
+          if (id && priorIdAt.has(id)) shared += 1;
+        }
+        const firstCurrent = ChatExporter.priorResponseId(current[0]);
+        if (shared >= 1 && firstCurrent && priorIdAt.has(firstCurrent)) {
+          const head = prior.slice(0, priorIdAt.get(firstCurrent)).map(ChatExporter.liveFromPrior);
+          return {
+            earlier: head,
+            earlierCount: head.length,
+            shared: shared,
+            status: head.length ? head.length + " earlier messages, matched on turn id" : "already in this chat",
+            use: head.length > 0,
+          };
+        }
+      }
+      const currentTurns = ChatExporter.priorTurns(current);
+      const priorTurns = ChatExporter.priorTurns(prior);
+      const currentKeys = currentTurns.map(ChatExporter.priorTurnKey);
+      const priorKeys = priorTurns.map(ChatExporter.priorTurnKey);
+      let best = null;
+      for (let i = 0; i < priorKeys.length; i++) {
+        for (let j = 0; j < currentKeys.length; j++) {
+          if (!priorKeys[i] || priorKeys[i] !== currentKeys[j]) continue;
+          let len = 0;
+          while (
+            i + len < priorKeys.length &&
+            j + len < currentKeys.length &&
+            priorKeys[i + len] &&
+            priorKeys[i + len] === currentKeys[j + len]
+          ) len += 1;
+          if (!best || len > best.len || (len === best.len && j < best.j)) best = { i: i, j: j, len: len };
+        }
+      }
+      const keysDiffer = ChatExporter.conversationKey(currentUrl) && ChatExporter.conversationKey(priorUrl)
+        && ChatExporter.conversationKey(currentUrl) !== ChatExporter.conversationKey(priorUrl);
+      const longEnough = best && best.len === 1 && priorKeys[best.i] && priorKeys[best.i].length >= 120;
+      const strong = best && (best.len >= 2 || (longEnough && !keysDiffer));
+      if (!strong || best.j !== 0) {
+        return best && best.j !== 0
+          ? { earlier: [], earlierCount: 0, shared: best.len, status: "overlap is not the start of this chat", use: false }
+          : none;
+      }
+      if (best.i === 0) {
+        return { earlier: [], earlierCount: 0, shared: best.len, status: "already in this chat", use: false };
+      }
+      const head = [];
+      priorTurns.slice(0, best.i).forEach((turn) => {
+        turn.users.concat(turn.assistants).forEach((msg) => head.push(ChatExporter.liveFromPrior(msg, head.length)));
+      });
+      const note = keysDiffer ? " (different link)" : "";
+      return {
+        earlier: head,
+        earlierCount: head.length,
+        shared: best.len,
+        status: head.length + " earlier messages, matched on " + best.len + " questions" + note,
+        use: head.length > 0,
+      };
+    },
+
+    applyPriorExports(chatData) {
+      const priors = ChatExporter._priorExports || [];
+      let messages = (chatData.messages || []).slice();
+      const notes = [];
+      const ordered = priors.slice().sort((left, right) => String(left.exportedAt || "").localeCompare(String(right.exportedAt || "")));
+      ordered.forEach((prior) => {
+        if (!prior.messages || !prior.messages.length) return;
+        const lined = ChatExporter.lineUpPrior(messages, prior.messages, chatData.threadUrl, prior.url);
+        prior.status = lined.status;
+        if (!lined.use) return;
+        messages = lined.earlier.concat(messages);
+        notes.push(prior.name + ": " + lined.status);
+      });
+      return { messages: messages, notes: notes };
+    },
+
     /**
      * Main export orchestrator. Extracts data, configures Turndown, and formats.
      * This function now filters messages based on _selectedMessageIds and visibility.
@@ -6387,6 +6549,14 @@
           .length,
         exportedAt: new Date(), // Set current timestamp just before export
       };
+      const lined = ChatExporter.applyPriorExports(chatDataForExport);
+      if (lined.messages.length !== chatDataForExport.messages.length) {
+        chatDataForExport.messages = lined.messages;
+        chatDataForExport.messageCount = lined.messages.filter((msg) => msg.author === "user").length;
+        UIManager.setExportStatus("Added " + (lined.messages.length - filteredMessages.length) + " earlier messages", 0.45);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      UIManager.renderPriorExports();
 
       let fileOutput = null;
       let fileName = null;
@@ -6579,10 +6749,19 @@
       if (element.parentElement === chrome) return;
       if (element.id === OUTLINE_CONTAINER_ID) {
         chrome.insertBefore(element, chrome.firstChild);
+      } else if (element.id === "export-priors") {
+        const outline = document.getElementById(OUTLINE_CONTAINER_ID);
+        const status = document.getElementById("export-status");
+        if (outline && outline.parentElement === chrome) chrome.insertBefore(element, outline.nextSibling);
+        else if (status && status.parentElement === chrome) chrome.insertBefore(element, status);
+        else chrome.insertBefore(element, chrome.firstChild);
       } else if (element.id === "export-status") {
         const outline = document.getElementById(OUTLINE_CONTAINER_ID);
-        const afterOutline = outline && outline.parentElement === chrome ? outline.nextSibling : chrome.firstChild;
-        chrome.insertBefore(element, afterOutline);
+        const priors = document.getElementById("export-priors");
+        const anchor = (priors && priors.parentElement === chrome && priors.nextSibling)
+          || (outline && outline.parentElement === chrome && outline.nextSibling)
+          || chrome.firstChild;
+        chrome.insertBefore(element, anchor);
       } else {
         chrome.appendChild(element);
       }
@@ -6749,6 +6928,132 @@
     /**
      * Adds the export buttons and auto-scroll status to the current page.
      */
+    async datasetTextFromZip(bytes) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const decoder = new TextDecoder();
+      let offset = 0;
+      while (offset + 30 <= bytes.length) {
+        if (view.getUint32(offset, true) !== 0x04034b50) break;
+        const method = view.getUint16(offset + 8, true);
+        const size = view.getUint32(offset + 18, true);
+        const nameLen = view.getUint16(offset + 26, true);
+        const extraLen = view.getUint16(offset + 28, true);
+        const nameStart = offset + 30;
+        const name = decoder.decode(bytes.subarray(nameStart, nameStart + nameLen));
+        const dataStart = nameStart + nameLen + extraLen;
+        if (name.endsWith(".dataset.json") && method === 0) {
+          return decoder.decode(bytes.subarray(dataStart, dataStart + size));
+        }
+        offset = dataStart + size;
+      }
+      return "";
+    },
+
+    async ingestPriorExport(file) {
+      ChatExporter._priorExports = ChatExporter._priorExports || [];
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const text = /\.zip$/i.test(file.name)
+          ? await UIManager.datasetTextFromZip(bytes)
+          : new TextDecoder().decode(bytes);
+        if (!text) throw new Error("no dataset.json in that zip");
+        const data = JSON.parse(text);
+        if (!data || !Array.isArray(data.messages)) throw new Error("not a dataset");
+        ChatExporter._priorExports.push({
+          name: file.name,
+          messages: data.messages,
+          url: (data.source && data.source.url) || "",
+          exportedAt: (data.source && data.source.exportedAt) || "",
+          status: "",
+        });
+      } catch (error) {
+        ChatExporter._priorExports.push({
+          name: file.name,
+          messages: [],
+          url: "",
+          exportedAt: "",
+          status: "Could not read: " + (error && error.message ? error.message : error),
+        });
+      }
+      UIManager.renderPriorExports();
+    },
+
+    ensurePriorExports() {
+      let panel = document.getElementById("export-priors");
+      if (panel) {
+        UIManager.dockExporterPiece(panel);
+        return panel;
+      }
+      panel = document.createElement("div");
+      panel.id = "export-priors";
+      panel.style.cssText = "width:300px;box-sizing:border-box;background:#fff;color:#333;border:1px solid #ddd;border-radius:8px;padding:6px 8px;";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Add prior exports";
+      button.title = "An older dataset.json or training zip of this same chat. Questions are the match, not the answers.";
+      button.style.cssText = "width:100%;border:none;background:#5b3f87;color:#fff;border-radius:4px;font:11px sans-serif;font-weight:700;padding:4px 8px;cursor:pointer;";
+      const input = document.createElement("input");
+      input.type = "file";
+      input.multiple = true;
+      input.accept = ".json,.zip,application/json,application/zip";
+      input.hidden = true;
+      button.onclick = () => input.click();
+      input.onchange = () => {
+        const files = Array.from(input.files || []);
+        input.value = "";
+        files.forEach((file) => UIManager.ingestPriorExport(file));
+      };
+      const list = document.createElement("div");
+      list.id = "export-prior-list";
+      panel.appendChild(button);
+      panel.appendChild(input);
+      panel.appendChild(list);
+      UIManager.dockExporterPiece(panel);
+      return panel;
+    },
+
+    renderPriorExports() {
+      UIManager.ensurePriorExports();
+      const list = document.getElementById("export-prior-list");
+      if (!list) return;
+      list.textContent = "";
+      const priors = ChatExporter._priorExports || [];
+      const chat = ChatExporter._grokFullChat;
+      const current = chat && chat.messages || [];
+      const currentUrl = chat && chat.threadUrl || "";
+      priors.forEach((prior, index) => {
+        if (!prior.status || prior.status.indexOf("Could not read") !== 0) {
+          prior.status = current.length
+            ? ChatExporter.lineUpPrior(current, prior.messages, currentUrl, prior.url).status
+            : "Waiting for this chat";
+        }
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin-top:6px;";
+        const text = document.createElement("div");
+        text.style.cssText = "flex:1;min-width:0;font:11px sans-serif;";
+        const name = document.createElement("div");
+        name.textContent = prior.name;
+        name.title = prior.name;
+        name.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+        const status = document.createElement("div");
+        status.textContent = prior.status;
+        status.style.cssText = "color:#555;";
+        text.appendChild(name);
+        text.appendChild(status);
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.textContent = "Remove";
+        remove.style.cssText = "border:none;background:#eee;color:#222;border-radius:4px;font:11px sans-serif;padding:2px 6px;cursor:pointer;";
+        remove.onclick = () => {
+          ChatExporter._priorExports.splice(index, 1);
+          UIManager.renderPriorExports();
+        };
+        row.appendChild(text);
+        row.appendChild(remove);
+        list.appendChild(row);
+      });
+    },
+
     addExportControls() {
       if (document.querySelector(`#${EXPORT_CONTAINER_ID}`)) {
         return;
@@ -7067,6 +7372,7 @@
       document.body.appendChild(container);
       UIManager.dockExporterPiece(container);
       UIManager.ensureExportStatus();
+      UIManager.ensurePriorExports();
       if (CURRENT_PLATFORM === GROK && ChatExporter._grokFullChat) {
         ChatExporter.keepVisibleGrokMatches(ChatExporter._grokFullChat);
       }
@@ -7906,6 +8212,7 @@
           }
           UIManager.pinExporterChrome(document.getElementById("export-chrome"));
           UIManager.ensureExportStatus();
+          UIManager.ensurePriorExports();
         } catch (error) {
           ChatExporter._lastError = String(error);
         }
