@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.34
+// @version      3.3.36
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.34";
+  const EXPORTER_VERSION = "3.3.36";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -747,8 +747,6 @@
   const OUTLINE_TITLE_ID = "ai-chat-exporter-outline-title";
   const OUTPUT_FILE_FORMAT_DEFAULT = "{platform}_{title}_{timestampLocal}";
   const GM_OUTPUT_FILE_FORMAT = "aiChatExporter_fileFormat";
-  const UPLOAD_FILE_CAP = 8 * 1024 * 1024;
-  const UPLOAD_STORE_CAP = 32 * 1024 * 1024;
   const UPLOAD_INDEX_KEY = "exporter-upload-index";
   const uploadStore = new Map();
   let uploadStoreBytes = 0;
@@ -808,10 +806,87 @@
     }
   }
 
+  let uploadSkipCurrent = false;
+  let uploadReadLabel = "";
+  let uploadReadListener = null;
+
+  function formatByteCount(size) {
+    const bytes = size || 0;
+    if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+    if (bytes >= 1024) return Math.round(bytes / 1024) + " KB";
+    return bytes + " B";
+  }
+
+  function excludeCurrentUpload() {
+    uploadSkipCurrent = true;
+  }
+
+  function noteUploadRead(event) {
+    const prefix = uploadReadLabel ? uploadReadLabel + " · " : "";
+    const total = event.total || event.loaded || 0;
+    UIManager.setExportStatus(
+      prefix + event.name + " · " + formatByteCount(event.loaded) + " / " + formatByteCount(total),
+      total ? event.loaded / total : 0
+    );
+    const button = document.getElementById("export-status-exclude");
+    if (button) button.hidden = false;
+  }
+
+  function finishUploadReadUi() {
+    const button = document.getElementById("export-status-exclude");
+    if (button) button.hidden = true;
+  }
+
+  async function readFileChunks(file, onProgress) {
+    uploadSkipCurrent = false;
+    const total = file.size || 0;
+    const report = (loaded) => {
+      if (onProgress) onProgress(loaded, total || loaded);
+    };
+    if (typeof file.stream !== "function") {
+      report(0);
+      const buffer = await file.arrayBuffer();
+      if (uploadSkipCurrent) return null;
+      report(buffer.byteLength);
+      return new Uint8Array(buffer);
+    }
+    const reader = file.stream().getReader();
+    const chunks = [];
+    let loaded = 0;
+    report(0);
+    while (true) {
+      if (uploadSkipCurrent) {
+        try { await reader.cancel(); } catch (error) { /* The caller treats this as excluded. */ }
+        return null;
+      }
+      const next = await reader.read();
+      if (next.done) break;
+      chunks.push(next.value);
+      loaded += next.value.byteLength;
+      report(loaded);
+    }
+    const bytes = new Uint8Array(loaded);
+    let offset = 0;
+    for (let index = 0; index < chunks.length; index++) {
+      bytes.set(chunks[index], offset);
+      offset += chunks[index].byteLength;
+    }
+    return bytes;
+  }
+
   function rememberUploadFile(file) {
-    if (!file || typeof file.name !== "string" || typeof file.arrayBuffer !== "function") return;
+    if (!file || typeof file.name !== "string") return;
+    if (typeof file.arrayBuffer !== "function" && typeof file.stream !== "function") return;
     const key = uploadKey(file.name, file.size, file.lastModified || 0);
-    if (uploadStore.has(key)) return;
+    if (uploadStore.has(key)) {
+      const existing = uploadStore.get(key);
+      if (!existing.bytes && !existing.file) {
+        existing.file = file;
+        existing.reason = "";
+        existing.ready = null;
+      }
+      return;
+    }
     const record = {
       key: key,
       name: file.name,
@@ -821,23 +896,9 @@
       bytes: null,
       reason: "",
       ready: null,
+      file: file,
     };
     uploadStore.set(key, record);
-    if (record.size > UPLOAD_FILE_CAP || uploadStoreBytes + record.size > UPLOAD_STORE_CAP) {
-      record.reason = "too-large";
-      record.ready = Promise.resolve(record);
-      rememberUploadIndex(record);
-      return;
-    }
-    record.ready = file.arrayBuffer().then((buffer) => {
-      record.bytes = new Uint8Array(buffer);
-      uploadStoreBytes += record.bytes.byteLength;
-      return writeUploadFile(record).then(() => record);
-    }).catch((error) => {
-      record.reason = "read-failed";
-      record.bytes = null;
-      return record;
-    });
   }
 
   function rememberUploadList(fileList) {
@@ -850,6 +911,7 @@
   document.addEventListener("change", (event) => {
     const target = event.target;
     if (!target || !target.files) return;
+    if (target.hasAttribute("webkitdirectory") || target.hasAttribute("directory")) return;
     rememberUploadList(target.files);
   }, true);
   document.addEventListener("drop", (event) => {
@@ -900,25 +962,87 @@
     }
   }
 
-  async function heldUploadRecords() {
-    document.querySelectorAll("input[type=file]").forEach((input) => {
-      rememberUploadList(input.files);
+  function waitUploadReady(record) {
+    if (!record || !record.ready || record.bytes || record.reason === "too-large" || record.reason === "read-failed" || record.reason === "read-timeout") {
+      return Promise.resolve(record);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(record);
+      };
+      const timer = setTimeout(() => {
+        if (!record.bytes && !record.reason) record.reason = "read-timeout";
+        finish();
+      }, 20000);
+      record.ready.then(finish, finish);
     });
+  }
+
+  async function readHeldRecord(record) {
+    if (!record || record.bytes || record.reason === "excluded" || record.reason === "read-failed") return record;
+    if (record.reading) return record.reading;
+    const file = record.file;
+    if (!file) {
+      if (record.ready) return waitUploadReady(record);
+      return record;
+    }
+    record.reading = (async () => {
+      try {
+        const bytes = await readFileChunks(file, (loaded, total) => {
+          const event = { name: record.name, loaded: loaded, total: total };
+          noteUploadRead(event);
+          if (uploadReadListener) uploadReadListener(event);
+        });
+        record.file = null;
+        if (!bytes) {
+          record.reason = "excluded";
+          record.bytes = null;
+          return record;
+        }
+        record.bytes = bytes;
+        uploadStoreBytes += bytes.byteLength;
+        await writeUploadFile(record);
+        return record;
+      } catch (error) {
+        record.reason = "read-failed";
+        record.bytes = null;
+        record.file = null;
+        return record;
+      } finally {
+        finishUploadReadUi();
+      }
+    })();
+    return record.reading;
+  }
+
+  async function heldUploadRecords(onProgress) {
     const pending = [];
     uploadStore.forEach((record) => {
-      if (record.ready) pending.push(record.ready);
+      if (record.bytes || record.reason === "excluded" || record.reason === "read-failed" || record.reason === "too-large") return;
+      if (record.file || record.ready) pending.push(record);
     });
-    if (pending.length) {
-      await Promise.all(pending);
+    for (let index = 0; index < pending.length; index++) {
+      uploadReadLabel = "File " + (index + 1) + "/" + pending.length;
+      if (onProgress) onProgress(index + 1, pending.length, pending[index].name || "file");
+      await readHeldRecord(pending[index]);
     }
+    uploadReadLabel = "";
+    finishUploadReadUi();
     const records = [];
     const seen = new Set();
     uploadStore.forEach((record) => {
       seen.add(record.key);
       records.push(record);
     });
-    for (const entry of readUploadIndex()) {
+    const indexEntries = readUploadIndex();
+    for (let index = 0; index < indexEntries.length; index++) {
+      const entry = indexEntries[index];
       if (!entry || seen.has(entry.key)) continue;
+      if (onProgress) onProgress(index + 1, indexEntries.length, entry.name || "saved file");
       const stored = await readStoredUpload(entry);
       if (stored) records.push(stored);
     }
@@ -933,6 +1057,7 @@
 
   function uploadHoldStatus(held, wanted) {
     let sawOtherSize = false;
+    let fallback = "";
     for (let index = 0; index < held.length; index++) {
       const record = held[index];
       if (!record || fileBaseName(record.name) !== fileBaseName(wanted.name)) continue;
@@ -941,8 +1066,12 @@
         continue;
       }
       if (record.bytes) return "found";
-      if (record.reason === "too-large") return "too-large";
+      if (record.reason === "excluded") fallback = fallback || "excluded";
+      else if (record.reason === "too-large") fallback = fallback || "too-large";
+      else if (record.reason === "read-failed" || record.reason === "read-timeout") fallback = fallback || record.reason;
+      else if (record.ready) fallback = fallback || "reading";
     }
+    if (fallback) return fallback;
     return sawOtherSize ? "wrong-size" : "missing";
   }
 
@@ -1053,6 +1182,13 @@
       debugButton.textContent = "Debug";
       debugButton.title = "Download what the last scan compared, including names it skipped.";
       debugButton.style.cssText = buttonStyle + "background:#eee;color:#222;";
+      const excludeButton = document.createElement("button");
+      excludeButton.type = "button";
+      excludeButton.textContent = "Exclude";
+      excludeButton.title = "Leave the file being read out of the export and keep going.";
+      excludeButton.disabled = true;
+      excludeButton.style.cssText = buttonStyle + "background:#eee;color:#222;";
+      excludeButton.onclick = () => excludeCurrentUpload();
 
       const scanTrack = document.createElement("div");
       scanTrack.style.cssText = "height:6px;background:#eee;border-radius:99px;overflow:hidden;margin-bottom:8px;";
@@ -1066,16 +1202,30 @@
         const clamped = Math.max(0, Math.min(1, ratio || 0));
         scanFill.style.width = Math.round(clamped * 100) + "%";
       };
+      uploadReadListener = (event) => {
+        const total = event.total || event.loaded || 0;
+        setScanProgress(
+          event.name + " · " + formatByteCount(event.loaded) + " / " + formatByteCount(total),
+          total ? event.loaded / total : 0
+        );
+        excludeButton.disabled = false;
+      };
       const statusText = {
         found: "found",
         missing: "missing",
         "wrong-size": "a file with this name has a different size",
-        "too-large": "over 8 MB, left out",
+        "too-large": "left out",
+        excluded: "excluded",
+        reading: "still reading",
+        "read-failed": "could not read",
+        "read-timeout": "read timed out",
       };
 
       const paint = async () => {
         const generation = ++paintGeneration;
         const held = await heldUploadRecords();
+        excludeButton.disabled = true;
+        finishUploadReadUi();
         if (generation !== paintGeneration) return;
         list.textContent = "";
         for (let index = 0; index < wants.length; index++) {
@@ -1183,6 +1333,8 @@
         scannedLine.textContent = scanned.length
           ? "Scanned: " + scanned.join(", ")
           : "Scanned: none";
+        finishUploadReadUi();
+        excludeButton.disabled = true;
         note.textContent = notes.join(" ");
         await paint();
       };
@@ -1215,6 +1367,7 @@
       };
 
       const close = (proceed) => {
+        uploadReadListener = null;
         document.removeEventListener("keydown", onKey);
         overlay.remove();
         resolve(proceed);
@@ -1264,6 +1417,7 @@
 
       actions.appendChild(uploadButton);
       actions.appendChild(scanButton);
+      actions.appendChild(excludeButton);
       actions.appendChild(debugButton);
       actions.appendChild(continueButton);
       actions.appendChild(cancelButton);
@@ -5142,19 +5296,32 @@
     },
 
     async formatToTrain(chatData, turndownServiceInstance) {
+      UIManager.setExportStatus("Writing the markdown", 0.55);
+      await new Promise((resolve) => setTimeout(resolve, 0));
       const markdown = ChatExporter.formatToMarkdown(chatData, turndownServiceInstance);
       const model = chatData.author || CURRENT_PLATFORM;
-      const held = await heldUploadRecords();
-      UIManager.setExportStatus("Checking uploaded files", 0.6);
+      const reportRead = (label, ratio) => (done, total, name) => {
+        UIManager.setExportStatus(
+          label + " " + done + "/" + total + " · " + name,
+          ratio
+        );
+      };
+      UIManager.setExportStatus("Reading saved files", 0.62);
+      const held = await heldUploadRecords(reportRead("Reading saved files", 0.66));
       const wants = chatUploadWants(chatData);
-      const needsPrompt = wants.some((wanted) => uploadHoldStatus(held, wanted) !== "found");
+      const needsPrompt = wants.some((wanted) => {
+        const status = uploadHoldStatus(held, wanted);
+        return status === "missing" || status === "wrong-size" || status === "read-failed" || status === "read-timeout" || status === "reading";
+      });
       if (needsPrompt) {
         UIManager.setExportStatus("Waiting for missing files", null);
         const proceed = await promptForMissingUploads(wants);
         if (!proceed) return null;
-        UIManager.setExportStatus("Copying the files", 0.75);
+        UIManager.setExportStatus("Reading the files you added", 0.78);
       }
-      const ready = await heldUploadRecords();
+      const ready = await heldUploadRecords(reportRead("Reading the files you added", 0.82));
+      UIManager.setExportStatus("Pairing turns", 0.86);
+      await new Promise((resolve) => setTimeout(resolve, 0));
       const claimed = new Set();
       const claimHeld = (wanted) => {
         for (const record of ready) {
@@ -6097,11 +6264,12 @@
       let fileName = null;
       let mimeType = "";
 
-      UIManager.setExportStatus("Building the file", 0.7);
       turndownServiceInstance = new TurndownService();
       ChatExporter.setupTurndownRules(turndownServiceInstance);
 
       if (format === "markdown") {
+        UIManager.setExportStatus("Writing the markdown", 0.7);
+        await new Promise((resolve) => setTimeout(resolve, 0));
         const markdownResult = ChatExporter.formatToMarkdown(
           chatDataForExport,
           turndownServiceInstance
@@ -6110,6 +6278,8 @@
         fileName = markdownResult.fileName;
         mimeType = "text/markdown;charset=utf-8";
       } else if (format === "json") {
+        UIManager.setExportStatus("Writing the JSON", 0.7);
+        await new Promise((resolve) => setTimeout(resolve, 0));
         const jsonResult = ChatExporter.formatToJSON(
           chatDataForExport,
           turndownServiceInstance
@@ -6123,7 +6293,8 @@
           settle("Stopped", false);
           return;
         }
-        UIManager.setExportStatus("Packing the zip", 0.85);
+        UIManager.setExportStatus("Packing the zip · " + train.files.length + " files", 0.92);
+        await new Promise((resolve) => setTimeout(resolve, 0));
         fileOutput = exporterBuildZip(train.files);
         fileName = train.zipName;
         mimeType = "application/zip";
@@ -6345,14 +6516,29 @@
         const label = document.createElement("div");
         label.id = "export-status-text";
         label.textContent = "Idle";
-        label.style.cssText = "font:11px sans-serif;color:#333;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+        label.style.cssText = "font:11px sans-serif;color:#333;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0;";
+        const exclude = document.createElement("button");
+        exclude.id = "export-status-exclude";
+        exclude.type = "button";
+        exclude.textContent = "Exclude";
+        exclude.hidden = true;
+        exclude.title = "Leave the file being read out of the export and keep going.";
+        exclude.style.cssText = "border:none;background:#eee;color:#222;border-radius:4px;font:11px sans-serif;font-weight:700;padding:2px 6px;cursor:pointer;";
+        exclude.onclick = (event) => {
+          event.stopPropagation();
+          excludeCurrentUpload();
+        };
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;align-items:center;gap:8px;margin-bottom:4px;";
+        row.appendChild(label);
+        row.appendChild(exclude);
         const track = document.createElement("div");
         track.style.cssText = "height:6px;background:#eee;border-radius:99px;overflow:hidden;";
         const fill = document.createElement("div");
         fill.id = "export-status-fill";
         fill.style.cssText = "height:100%;width:0;background:#5b3f87;border-radius:99px;";
         track.appendChild(fill);
-        strip.appendChild(label);
+        strip.appendChild(row);
         strip.appendChild(track);
       }
       UIManager.dockExporterPiece(strip);
