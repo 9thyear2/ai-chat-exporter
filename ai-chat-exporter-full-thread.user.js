@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.33
+// @version      3.3.34
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.33";
+  const EXPORTER_VERSION = "3.3.34";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1224,25 +1224,42 @@
       };
       continueButton.onclick = () => close(true);
       cancelButton.onclick = () => close(false);
-      debugButton.onclick = async () => {
-        const held = await heldUploadRecords();
-        const payload = {
-          at: new Date().toISOString(),
-          wants: wants.map((wanted) => ({
-            name: wanted.name,
-            base: fileBaseName(wanted.name),
-            size: wanted.size || 0,
-            mediaType: wanted.mediaType || "",
-            status: uploadHoldStatus(held, wanted),
-          })),
-          scans: scanLog,
-        };
-        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-        Utils.downloadFile(
-          "missing-files-" + stamp + ".json",
-          JSON.stringify(payload, null, 2),
-          "application/json"
-        );
+      debugButton.onclick = () => {
+        const previous = debugButton.textContent;
+        debugButton.disabled = true;
+        debugButton.textContent = "Saving…";
+        scanStatus.textContent = "Saving the debug file…";
+        try {
+          const held = [];
+          uploadStore.forEach((record) => held.push(record));
+          const payload = {
+            at: new Date().toISOString(),
+            wants: wants.map((wanted) => ({
+              name: wanted.name,
+              base: fileBaseName(wanted.name),
+              size: wanted.size || 0,
+              mediaType: wanted.mediaType || "",
+              status: uploadHoldStatus(held, wanted),
+            })),
+            scans: scanLog,
+          };
+          const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+          const name = "missing-files-" + stamp + ".json";
+          ChatExporter.triggerDebugDownload(
+            JSON.stringify(payload, null, 2),
+            name,
+            "application/json"
+          );
+          debugButton.textContent = "Saved";
+          scanStatus.textContent = "Saved " + name;
+        } catch (error) {
+          debugButton.textContent = "Failed";
+          scanStatus.textContent = "Debug failed: " + error;
+        }
+        setTimeout(() => {
+          debugButton.disabled = false;
+          debugButton.textContent = previous;
+        }, 2000);
       };
 
       actions.appendChild(uploadButton);
