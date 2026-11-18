@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.42
+// @version      3.3.43
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.42";
+  const EXPORTER_VERSION = "3.3.43";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -5444,7 +5444,8 @@
         );
       };
       UIManager.setExportStatus("Reading saved files", 0.62);
-      const held = await heldUploadRecords(reportRead("Reading saved files", 0.66));
+      const priorHeld = ChatExporter.priorHeldRecords();
+      const held = (await heldUploadRecords(reportRead("Reading saved files", 0.66))).concat(priorHeld);
       const wants = chatUploadWants(chatData);
       const needsPrompt = wants.some((wanted) => {
         const status = uploadHoldStatus(held, wanted);
@@ -5456,7 +5457,7 @@
         if (!proceed) return null;
         UIManager.setExportStatus("Reading the files you added", 0.78);
       }
-      const ready = await heldUploadRecords(reportRead("Reading the files you added", 0.82));
+      const ready = (await heldUploadRecords(reportRead("Reading the files you added", 0.82))).concat(priorHeld);
       UIManager.setExportStatus("Pairing turns", 0.86);
       await new Promise((resolve) => setTimeout(resolve, 0));
       const claimed = new Set();
@@ -5561,8 +5562,11 @@
           }
         }
         if (isUser && files.length) {
-          const notes = files.map(fileNote).join("\n\n");
-          content = content ? content + "\n\n" + notes : notes;
+          const notes = files
+            .filter((file) => content.indexOf("[file " + file.name + "]") === -1)
+            .map(fileNote)
+            .join("\n\n");
+          if (notes) content = content ? content + "\n\n" + notes : notes;
         }
         const record = {
           role: isUser ? "user" : "assistant",
@@ -6229,7 +6233,13 @@
         contentMarkdown: text,
         contentText: text,
         thinking: record.thinking || "",
-        uploads: [],
+        uploads: Array.isArray(record.files)
+          ? record.files.filter((file) => file && file.name).map((file) => ({
+              name: file.name,
+              size: Number(file.bytes) || 0,
+              mediaType: file.mediaType || "",
+            }))
+          : [],
         _prior: true,
         timestamp: new Date(0),
       };
@@ -6309,6 +6319,14 @@
         status: head.length + " earlier messages, matched on " + best.len + " questions" + note,
         use: head.length > 0,
       };
+    },
+
+    priorHeldRecords() {
+      const records = [];
+      (this._priorExports || []).forEach((prior) => {
+        (prior.fileRecords || []).forEach((record) => records.push(record));
+      });
+      return records;
     },
 
     applyPriorExports(chatData) {
@@ -6942,9 +6960,10 @@
     /**
      * Adds the export buttons and auto-scroll status to the current page.
      */
-    async datasetTextFromZip(bytes) {
+    readStoredZip(bytes) {
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       const decoder = new TextDecoder();
+      const entries = [];
       let offset = 0;
       while (offset + 30 <= bytes.length) {
         if (view.getUint32(offset, true) !== 0x04034b50) break;
@@ -6955,19 +6974,61 @@
         const nameStart = offset + 30;
         const name = decoder.decode(bytes.subarray(nameStart, nameStart + nameLen));
         const dataStart = nameStart + nameLen + extraLen;
-        if (name.endsWith(".dataset.json") && method === 0) {
-          return decoder.decode(bytes.subarray(dataStart, dataStart + size));
+        if (method === 0 && dataStart + size <= bytes.length) {
+          entries.push({ name: name, bytes: bytes.subarray(dataStart, dataStart + size) });
         }
         offset = dataStart + size;
       }
-      return "";
+      return entries;
+    },
+
+    priorFileRecords(data, entries) {
+      const byPath = new Map();
+      entries.forEach((entry) => {
+        if (entry.name.indexOf("files/") === 0 && entry.name.length > 6) byPath.set(entry.name, entry.bytes);
+      });
+      const records = [];
+      const seen = new Set();
+      const add = (name, path, raw, mediaType) => {
+        if (!name || !raw) return;
+        const key = path + "\n" + raw.byteLength;
+        if (seen.has(key)) return;
+        seen.add(key);
+        records.push({
+          key: "prior:" + key,
+          name: name,
+          size: raw.byteLength,
+          bytes: raw,
+          mediaType: mediaType || "",
+        });
+      };
+      (data.messages || []).forEach((msg) => {
+        (msg.files || []).forEach((file) => {
+          if (!file || !file.name) return;
+          const named = "files/" + file.name;
+          const path = file.path && byPath.has(file.path) ? file.path : named;
+          add(file.name, path, byPath.get(path), file.mediaType);
+        });
+      });
+      byPath.forEach((raw, path) => {
+        add(path.slice(path.lastIndexOf("/") + 1), path, raw, "");
+      });
+      return records;
+    },
+
+    async datasetTextFromZip(bytes) {
+      const entries = UIManager.readStoredZip(bytes);
+      const dataset = entries.find((entry) => entry.name.endsWith(".dataset.json"));
+      return dataset ? new TextDecoder().decode(dataset.bytes) : "";
     },
 
     async ingestPriorExport(file) {
       ChatExporter._priorExports = ChatExporter._priorExports || [];
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
-        const text = /\.zip$/i.test(file.name)
+        const zipped = /\.zip$/i.test(file.name);
+        const entries = zipped ? UIManager.readStoredZip(bytes) : [];
+        const text = zipped
           ? await UIManager.datasetTextFromZip(bytes)
           : new TextDecoder().decode(bytes);
         if (!text) throw new Error("no dataset.json in that zip");
@@ -6978,6 +7039,7 @@
           messages: data.messages,
           url: (data.source && data.source.url) || "",
           exportedAt: (data.source && data.source.exportedAt) || "",
+          fileRecords: zipped ? UIManager.priorFileRecords(data, entries) : [],
           status: "",
         });
       } catch (error) {
@@ -7040,6 +7102,8 @@
           prior.status = current.length
             ? ChatExporter.lineUpPrior(current, prior.messages, currentUrl, prior.url).status
             : "Waiting for this chat";
+          const kept = (prior.fileRecords || []).length;
+          if (kept) prior.status += " · " + kept + " files kept";
         }
         const row = document.createElement("div");
         row.style.cssText = "display:flex;gap:6px;align-items:flex-start;margin-top:6px;";
