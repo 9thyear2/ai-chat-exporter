@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.32
+// @version      3.3.33
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.32";
+  const EXPORTER_VERSION = "3.3.33";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -972,6 +972,8 @@
   function promptForMissingUploads(wants) {
     return new Promise((resolve) => {
       const scanned = [];
+      const scanLog = [];
+      let paintGeneration = 0;
       const overlay = document.createElement("div");
       overlay.id = "export-missing-files";
       overlay.style.cssText = [
@@ -1046,6 +1048,11 @@
       cancelButton.type = "button";
       cancelButton.textContent = "Cancel";
       cancelButton.style.cssText = buttonStyle + "background:#eee;color:#222;";
+      const debugButton = document.createElement("button");
+      debugButton.type = "button";
+      debugButton.textContent = "Debug";
+      debugButton.title = "Download what the last scan compared, including names it skipped.";
+      debugButton.style.cssText = buttonStyle + "background:#eee;color:#222;";
 
       const scanTrack = document.createElement("div");
       scanTrack.style.cssText = "height:6px;background:#eee;border-radius:99px;overflow:hidden;margin-bottom:8px;";
@@ -1067,16 +1074,25 @@
       };
 
       const paint = async () => {
+        const generation = ++paintGeneration;
         const held = await heldUploadRecords();
+        if (generation !== paintGeneration) return;
         list.textContent = "";
         for (let index = 0; index < wants.length; index++) {
           const wanted = wants[index];
           const status = uploadHoldStatus(held, wanted);
           const row = document.createElement("div");
           const sizeText = wanted.size ? wanted.size + " bytes" : "size not recorded";
-          row.textContent = fileBaseName(wanted.name) + " — " + sizeText + " — " + statusText[status];
-          row.style.cssText = "padding:6px 8px;border-radius:6px;background:"
+          row.style.cssText = "display:flex;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;background:"
             + (status === "found" ? "#e8f5e9" : "#fff6e0") + ";";
+          const name = document.createElement("span");
+          name.textContent = fileBaseName(wanted.name) + " — " + sizeText;
+          name.style.cssText = "min-width:0;overflow-wrap:anywhere;";
+          const mark = document.createElement("span");
+          mark.textContent = statusText[status];
+          mark.style.cssText = "white-space:nowrap;font-weight:700;";
+          row.appendChild(name);
+          row.appendChild(mark);
           list.appendChild(row);
         }
         scannedLine.textContent = scanned.length
@@ -1084,26 +1100,54 @@
           : "Scanned: none";
       };
 
+      const namesAreClose = (left, right) => {
+        const a = String(left || "").toLowerCase();
+        const b = String(right || "").toLowerCase();
+        if (!a || !b || a === b) return false;
+        const width = 12;
+        return (a.length >= width && b.indexOf(a.slice(0, width)) === 0)
+          || (b.length >= width && a.indexOf(b.slice(0, width)) === 0);
+      };
+
       const consider = async (fileList, folderName) => {
         const notes = [];
         const top = [];
+        const nestedHits = [];
+        const close = [];
+        const topSample = [];
+        const nestedSample = [];
         let nested = 0;
         const total = fileList.length;
+        const wantedBases = wants.map((wanted) => fileBaseName(wanted.name));
         for (let index = 0; index < total; index++) {
           const file = fileList[index];
           const relative = file.webkitRelativePath || file.name || "";
           const parts = String(relative).split("/").filter(Boolean);
-          if (folderName && parts.length > 2) {
+          const base = fileBaseName(relative);
+          const isNested = !!(folderName && parts.length > 2);
+          if (isNested) {
             nested += 1;
+            if (nestedSample.length < 40) nestedSample.push(relative);
+            if (wantedBases.indexOf(base) !== -1 && nestedHits.length < 50) {
+              nestedHits.push({ name: base, path: relative, size: file.size || 0 });
+            } else if (close.length < 40 && wantedBases.some((wanted) => namesAreClose(wanted, base))) {
+              close.push({ name: base, path: relative, size: file.size || 0, where: "subfolder" });
+            }
           } else {
             top.push(file);
+            if (topSample.length < 40) topSample.push(base);
+            if (close.length < 40 && wantedBases.indexOf(base) === -1 && wantedBases.some((wanted) => namesAreClose(wanted, base))) {
+              close.push({ name: base, path: relative, size: file.size || 0, where: "folder" });
+            }
           }
           if (index % 200 === 0 || index === total - 1) {
             const label = folderName ? "Scanning " + folderName : "Checking files";
-            setScanProgress(label + "… " + (index + 1) + " / " + total, (index + 1) / total);
+            setScanProgress(label + "… " + (index + 1) + " / " + total, (index + 1) / Math.max(total, 1));
             await new Promise((resolve) => setTimeout(resolve, 0));
           }
         }
+        const kept = [];
+        const sizeMismatch = [];
         for (let index = 0; index < top.length; index++) {
           const file = top[index];
           const base = fileBaseName(file.webkitRelativePath || file.name);
@@ -1111,17 +1155,34 @@
           if (!named.length) continue;
           const sized = named.filter((wanted) => !wanted.size || wanted.size === file.size);
           if (!sized.length) {
+            sizeMismatch.push({ name: base, size: file.size || 0, wantedSize: named[0].size });
             notes.push(base + " is " + file.size + " bytes. The chat recorded " + named[0].size + ".");
             continue;
           }
           rememberUploadFile(file);
+          kept.push({ name: base, path: file.webkitRelativePath || file.name, size: file.size || 0 });
         }
         if (folderName && scanned.indexOf(folderName) === -1) scanned.push(folderName);
+        scanLog.push({
+          folder: folderName || "",
+          listed: total,
+          topLevel: top.length,
+          nested: nested,
+          kept: kept,
+          sizeMismatch: sizeMismatch,
+          exactNameInSubfolder: nestedHits,
+          closeNames: close,
+          topLevelSample: topSample,
+          nestedSample: nestedSample,
+        });
         const done = folderName
           ? folderName + ": " + top.length + " files in the folder"
             + (nested ? ", " + nested + " in subfolders left out" : "")
           : "Checked " + top.length + " files";
         setScanProgress(done, 1);
+        scannedLine.textContent = scanned.length
+          ? "Scanned: " + scanned.join(", ")
+          : "Scanned: none";
         note.textContent = notes.join(" ");
         await paint();
       };
@@ -1163,9 +1224,30 @@
       };
       continueButton.onclick = () => close(true);
       cancelButton.onclick = () => close(false);
+      debugButton.onclick = async () => {
+        const held = await heldUploadRecords();
+        const payload = {
+          at: new Date().toISOString(),
+          wants: wants.map((wanted) => ({
+            name: wanted.name,
+            base: fileBaseName(wanted.name),
+            size: wanted.size || 0,
+            mediaType: wanted.mediaType || "",
+            status: uploadHoldStatus(held, wanted),
+          })),
+          scans: scanLog,
+        };
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        Utils.downloadFile(
+          "missing-files-" + stamp + ".json",
+          JSON.stringify(payload, null, 2),
+          "application/json"
+        );
+      };
 
       actions.appendChild(uploadButton);
       actions.appendChild(scanButton);
+      actions.appendChild(debugButton);
       actions.appendChild(continueButton);
       actions.appendChild(cancelButton);
       panel.appendChild(title);
