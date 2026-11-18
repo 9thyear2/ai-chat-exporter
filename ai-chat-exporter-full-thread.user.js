@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.31
+// @version      3.3.32
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.31";
+  const EXPORTER_VERSION = "3.3.32";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1002,7 +1002,7 @@
       title.style.cssText = "font-weight:700;font-size:16px;margin-bottom:8px;";
 
       const explanation = document.createElement("p");
-      explanation.textContent = "These files were named in the chat, but this browser does not have a copy. Upload them, or scan a folder. A file is kept when the name matches. If the chat recorded a size, that has to match too. You can scan more than one folder.";
+      explanation.textContent = "These files were named in the chat, but this browser does not have a copy. Upload them, or scan a folder. A scan reads that folder only, not folders inside it. A file is kept when the name matches. If the chat recorded a size, that has to match too. You can scan more than one folder.";
       explanation.style.cssText = "margin:0 0 12px;line-height:1.4;";
 
       const list = document.createElement("div");
@@ -1047,6 +1047,18 @@
       cancelButton.textContent = "Cancel";
       cancelButton.style.cssText = buttonStyle + "background:#eee;color:#222;";
 
+      const scanTrack = document.createElement("div");
+      scanTrack.style.cssText = "height:6px;background:#eee;border-radius:99px;overflow:hidden;margin-bottom:8px;";
+      const scanFill = document.createElement("div");
+      scanFill.style.cssText = "height:100%;width:0;background:#5b3f87;";
+      scanTrack.appendChild(scanFill);
+      const scanStatus = document.createElement("div");
+      scanStatus.style.cssText = "font-size:12px;color:#333;min-height:1.2em;margin-bottom:8px;";
+      const setScanProgress = (text, ratio) => {
+        scanStatus.textContent = text;
+        const clamped = Math.max(0, Math.min(1, ratio || 0));
+        scanFill.style.width = Math.round(clamped * 100) + "%";
+      };
       const statusText = {
         found: "found",
         missing: "missing",
@@ -1074,8 +1086,26 @@
 
       const consider = async (fileList, folderName) => {
         const notes = [];
-        for (let index = 0; index < fileList.length; index++) {
+        const top = [];
+        let nested = 0;
+        const total = fileList.length;
+        for (let index = 0; index < total; index++) {
           const file = fileList[index];
+          const relative = file.webkitRelativePath || file.name || "";
+          const parts = String(relative).split("/").filter(Boolean);
+          if (folderName && parts.length > 2) {
+            nested += 1;
+          } else {
+            top.push(file);
+          }
+          if (index % 200 === 0 || index === total - 1) {
+            const label = folderName ? "Scanning " + folderName : "Checking files";
+            setScanProgress(label + "… " + (index + 1) + " / " + total, (index + 1) / total);
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          }
+        }
+        for (let index = 0; index < top.length; index++) {
+          const file = top[index];
           const base = fileBaseName(file.webkitRelativePath || file.name);
           const named = wants.filter((wanted) => fileBaseName(wanted.name) === base);
           if (!named.length) continue;
@@ -1087,6 +1117,11 @@
           rememberUploadFile(file);
         }
         if (folderName && scanned.indexOf(folderName) === -1) scanned.push(folderName);
+        const done = folderName
+          ? folderName + ": " + top.length + " files in the folder"
+            + (nested ? ", " + nested + " in subfolders left out" : "")
+          : "Checked " + top.length + " files";
+        setScanProgress(done, 1);
         note.textContent = notes.join(" ");
         await paint();
       };
@@ -1096,7 +1131,13 @@
       uploadInput.onchange = () => {
         const files = Array.from(uploadInput.files || []);
         uploadInput.value = "";
-        if (files.length) consider(files, "");
+        if (!files.length) return;
+        uploadButton.disabled = true;
+        scanButton.disabled = true;
+        consider(files, "").finally(() => {
+          uploadButton.disabled = false;
+          scanButton.disabled = false;
+        });
       };
       folderInput.onchange = () => {
         const files = Array.from(folderInput.files || []);
@@ -1104,7 +1145,12 @@
         if (!files.length) return;
         const relative = files[0].webkitRelativePath || "";
         const folderName = relative.split("/")[0] || "folder";
-        consider(files, folderName);
+        uploadButton.disabled = true;
+        scanButton.disabled = true;
+        consider(files, folderName).finally(() => {
+          uploadButton.disabled = false;
+          scanButton.disabled = false;
+        });
       };
 
       const close = (proceed) => {
@@ -1125,6 +1171,8 @@
       panel.appendChild(title);
       panel.appendChild(explanation);
       panel.appendChild(list);
+      panel.appendChild(scanStatus);
+      panel.appendChild(scanTrack);
       panel.appendChild(note);
       panel.appendChild(scannedLine);
       panel.appendChild(actions);
@@ -4998,11 +5046,14 @@
       const markdown = ChatExporter.formatToMarkdown(chatData, turndownServiceInstance);
       const model = chatData.author || CURRENT_PLATFORM;
       const held = await heldUploadRecords();
+      UIManager.setExportStatus("Checking uploaded files", 0.6);
       const wants = chatUploadWants(chatData);
       const needsPrompt = wants.some((wanted) => uploadHoldStatus(held, wanted) !== "found");
       if (needsPrompt) {
+        UIManager.setExportStatus("Waiting for missing files", null);
         const proceed = await promptForMissingUploads(wants);
         if (!proceed) return null;
+        UIManager.setExportStatus("Copying the files", 0.75);
       }
       const ready = await heldUploadRecords();
       const claimed = new Set();
@@ -5712,6 +5763,14 @@
      * @param {string} format - The desired output format ('markdown' or 'json').
      */
     async initiateExport(format) {
+      let settled = false;
+      const settle = (message, ok) => {
+        if (settled) return;
+        settled = true;
+        UIManager.finishExportStatus(message, ok);
+      };
+      UIManager.beginExportStatus("Loading the thread");
+      try {
       if (CURRENT_PLATFORM === GROK) {
         const buttons = [
           document.getElementById("export-markdown-btn"),
@@ -5772,6 +5831,7 @@
           });
         }
         if (!loaded || !loaded.messages || !loaded.messages.length) {
+          settle("The thread did not load", false);
           alert(
             "Kimi did not return this chat. Use Debug to save a zip of this page and the network calls, then send that zip back."
           );
@@ -5811,6 +5871,7 @@
               "Open WebUI did not return this chat. The exporter reads the same JSON as Download → Export chat (.json). Sign in if you are not, then export again."
             );
           }
+          settle("The thread did not load", false);
           return;
         }
         ChatExporter._currentChatData = loaded;
@@ -5822,10 +5883,12 @@
       }
 
       // Use the _currentChatData that matches the outline's IDs
+      UIManager.setExportStatus("Choosing messages", 0.45);
       const rawChatData = ChatExporter._currentChatData;
       let turndownServiceInstance = null;
 
       if (!rawChatData || rawChatData.messages.length === 0) {
+        settle("No messages to export", false);
         alert("No messages found to export.");
         return;
       }
@@ -5902,6 +5965,7 @@
       );
 
       if (filteredMessages.length === 0) {
+        settle("No messages selected", false);
         alert(
           "No messages selected or visible for export. Please check at least one question in the outline or clear your search filter."
         );
@@ -5934,6 +5998,7 @@
       let fileName = null;
       let mimeType = "";
 
+      UIManager.setExportStatus("Building the file", 0.7);
       turndownServiceInstance = new TurndownService();
       ChatExporter.setupTurndownRules(turndownServiceInstance);
 
@@ -5955,17 +6020,32 @@
         mimeType = "application/json;charset=utf-8";
       } else if (format === "train") {
         const train = await ChatExporter.formatToTrain(chatDataForExport, turndownServiceInstance);
-        if (!train) return;
+        if (!train) {
+          settle("Stopped", false);
+          return;
+        }
+        UIManager.setExportStatus("Packing the zip", 0.85);
         fileOutput = exporterBuildZip(train.files);
         fileName = train.zipName;
         mimeType = "application/zip";
       } else {
+        settle("Unknown export", false);
         alert("Invalid export format selected.");
         return;
       }
 
+      UIManager.setExportStatus("Saving the file", 0.95);
       if (fileOutput && fileName) {
         Utils.downloadFile(fileName, fileOutput, mimeType);
+        settle("Saved " + fileName, true);
+      } else {
+        settle("Nothing to save", false);
+      }
+      } catch (error) {
+        console.error("Export failed.", error);
+        settle("Stopped: " + error, false);
+      } finally {
+        if (!settled) settle("Stopped", false);
       }
     },
   };
@@ -5979,6 +6059,11 @@
       #${OUTLINE_CONTAINER_ID} {
         background-color: #fff !important;
         color: #333 !important;
+      }
+
+      @keyframes export-status-slide {
+        from { transform: translateX(-120%); }
+        to { transform: translateX(320%); }
       }
 
       /* Force the search input to have a light background and text color */
@@ -6089,6 +6174,10 @@
       if (element.parentElement === chrome) return;
       if (element.id === OUTLINE_CONTAINER_ID) {
         chrome.insertBefore(element, chrome.firstChild);
+      } else if (element.id === "export-status") {
+        const outline = document.getElementById(OUTLINE_CONTAINER_ID);
+        const afterOutline = outline && outline.parentElement === chrome ? outline.nextSibling : chrome.firstChild;
+        chrome.insertBefore(element, afterOutline);
       } else {
         chrome.appendChild(element);
       }
@@ -6146,6 +6235,95 @@
       };
       handle.addEventListener("pointerup", finish);
       handle.addEventListener("pointercancel", finish);
+    },
+
+    ensureExportStatus() {
+      let strip = document.getElementById("export-status");
+      if (!strip) {
+        strip = document.createElement("div");
+        strip.id = "export-status";
+        strip.style.cssText = "width:300px;box-sizing:border-box;background:#fff;color:#333;border:1px solid #ddd;border-radius:8px;padding:6px 8px;";
+        const label = document.createElement("div");
+        label.id = "export-status-text";
+        label.textContent = "Idle";
+        label.style.cssText = "font:11px sans-serif;color:#333;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+        const track = document.createElement("div");
+        track.style.cssText = "height:6px;background:#eee;border-radius:99px;overflow:hidden;";
+        const fill = document.createElement("div");
+        fill.id = "export-status-fill";
+        fill.style.cssText = "height:100%;width:0;background:#5b3f87;border-radius:99px;";
+        track.appendChild(fill);
+        strip.appendChild(label);
+        strip.appendChild(track);
+      }
+      UIManager.dockExporterPiece(strip);
+      return strip;
+    },
+
+    renderExportStatus() {
+      const strip = UIManager.ensureExportStatus();
+      const label = strip.querySelector("#export-status-text");
+      const fill = strip.querySelector("#export-status-fill");
+      if (!label || !fill) return;
+      const live = UIManager._exportStatusLive;
+      const started = UIManager._exportStatusStarted || 0;
+      const seconds = started ? Math.max(0, Math.floor((Date.now() - started) / 1000)) : 0;
+      const text = UIManager._exportStatusText || "Idle";
+      label.textContent = live && seconds > 0 ? text + " · " + seconds + "s" : text;
+      label.title = label.textContent;
+      if (live && UIManager._exportStatusRatio == null) {
+        fill.style.width = "40%";
+        fill.style.animation = "export-status-slide 1.1s linear infinite";
+        return;
+      }
+      fill.style.animation = "none";
+      fill.style.transform = "none";
+      const ratio = UIManager._exportStatusRatio == null ? 0 : UIManager._exportStatusRatio;
+      fill.style.width = Math.round(Math.max(0, Math.min(1, ratio)) * 100) + "%";
+    },
+
+    beginExportStatus(message) {
+      UIManager._exportStatusText = message;
+      UIManager._exportStatusRatio = null;
+      UIManager._exportStatusStarted = Date.now();
+      UIManager._exportStatusLive = true;
+      if (UIManager._exportStatusTimer) clearInterval(UIManager._exportStatusTimer);
+      UIManager._exportStatusTimer = setInterval(() => {
+        if (UIManager._exportStatusLive) UIManager.renderExportStatus();
+      }, 1000);
+      UIManager.renderExportStatus();
+    },
+
+    setExportStatus(message, ratio) {
+      UIManager._exportStatusText = message;
+      UIManager._exportStatusRatio = ratio;
+      if (!UIManager._exportStatusStarted) UIManager._exportStatusStarted = Date.now();
+      UIManager._exportStatusLive = true;
+      UIManager.renderExportStatus();
+    },
+
+    finishExportStatus(message, ok) {
+      UIManager._exportStatusLive = false;
+      if (UIManager._exportStatusTimer) {
+        clearInterval(UIManager._exportStatusTimer);
+        UIManager._exportStatusTimer = null;
+      }
+      UIManager._exportStatusText = message;
+      UIManager._exportStatusRatio = 1;
+      UIManager.renderExportStatus();
+      const fill = document.getElementById("export-status-fill");
+      if (fill) fill.style.background = ok ? "#1e7e34" : "#bd2130";
+      const started = UIManager._exportStatusStarted;
+      if (!ok) return;
+      setTimeout(() => {
+        if (UIManager._exportStatusLive || UIManager._exportStatusStarted !== started) return;
+        UIManager._exportStatusText = "Idle";
+        UIManager._exportStatusRatio = 0;
+        UIManager._exportStatusStarted = 0;
+        UIManager.renderExportStatus();
+        const bar = document.getElementById("export-status-fill");
+        if (bar) bar.style.background = "#5b3f87";
+      }, 4000);
     },
 
     /**
@@ -6468,6 +6646,7 @@
 
       document.body.appendChild(container);
       UIManager.dockExporterPiece(container);
+      UIManager.ensureExportStatus();
       if (CURRENT_PLATFORM === GROK && ChatExporter._grokFullChat) {
         ChatExporter.keepVisibleGrokMatches(ChatExporter._grokFullChat);
       }
@@ -7306,6 +7485,7 @@
             UIManager.addExportControls();
           }
           UIManager.pinExporterChrome(document.getElementById("export-chrome"));
+          UIManager.ensureExportStatus();
         } catch (error) {
           ChatExporter._lastError = String(error);
         }
