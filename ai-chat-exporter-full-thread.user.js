@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.47
+// @version      3.3.48
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.47";
+  const EXPORTER_VERSION = "3.3.48";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -2314,6 +2314,117 @@
       return match ? match[0] : "";
     },
 
+    chatgptCatalog() {
+      const entries = [];
+      let store;
+      try {
+        store = localStorage;
+      } catch (error) {
+        return entries;
+      }
+      for (let index = 0; index < store.length; index++) {
+        const key = store.key(index) || "";
+        if (!/\/models$/.test(key)) continue;
+        let parsed = null;
+        try {
+          parsed = JSON.parse(store.getItem(key) || "null");
+        } catch (error) {
+          parsed = null;
+        }
+        const categories = parsed && parsed.value && parsed.value.categories;
+        if (!Array.isArray(categories)) continue;
+        categories.forEach((category) => {
+          const id = category && category.defaultModel;
+          if (!id || entries.some((entry) => entry.id === id)) return;
+          entries.push({
+            id: String(id),
+            name: String(category.label || id),
+            version: String(category.shortLabel || category.modelVersion || ""),
+            lane: String(category.modelLane || ""),
+            description: String(category.description || category.tagline || ""),
+            legacy: Boolean(category.subcategory),
+          });
+        });
+      }
+      return entries;
+    },
+
+    chatgptWords(text) {
+      return String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(Boolean);
+    },
+
+    chatgptLabelScore(buttonText, entry) {
+      const button = this.chatgptWords(buttonText);
+      if (!button.length) return 0;
+      const hay = this.chatgptWords([entry.name, entry.lane].join(" "));
+      const matched = button.every((word) => hay.some((part) => part === word || (word.length >= 4 && part.startsWith(word))));
+      return matched ? button.length : 0;
+    },
+
+    chatgptComposerModel() {
+      const catalog = this.chatgptCatalog();
+      if (!catalog.length) return null;
+      const root = document.querySelector("[data-composer-trailing-controls]");
+      if (!root) return null;
+      const shown = [...root.querySelectorAll("button")].map((button) => ({
+        pressed: button.getAttribute("aria-pressed") === "true",
+        toggle: button.hasAttribute("aria-pressed"),
+        text: (button.innerText || "").replace(/\s+/g, " ").trim(),
+      })).filter((button) => button.text);
+      const exact = shown.find((button) => !button.toggle && catalog.some((entry) => {
+        const text = button.text.toLowerCase();
+        return text === entry.name.toLowerCase() || (entry.version && text === entry.version.toLowerCase());
+      }));
+      if (exact) {
+        const text = exact.text.toLowerCase();
+        return catalog.find((entry) => text === entry.name.toLowerCase() || (entry.version && text === entry.version.toLowerCase())) || null;
+      }
+      const pressed = shown.filter((button) => button.pressed);
+      let best = null;
+      let bestScore = 0;
+      pressed.forEach((button) => {
+        catalog.forEach((entry) => {
+          const score = this.chatgptLabelScore(button.text, entry);
+          if (score > bestScore) {
+            best = entry;
+            bestScore = score;
+          }
+        });
+      });
+      if (best) return best;
+      const avoided = new Set();
+      shown.filter((button) => button.toggle).forEach((button) => {
+        catalog.forEach((entry) => {
+          if (this.chatgptLabelScore(button.text, entry) > 0) avoided.add(entry.id);
+        });
+      });
+      const rest = catalog.filter((entry) => !avoided.has(entry.id) && !entry.legacy);
+      return rest[0] || catalog.find((entry) => !avoided.has(entry.id)) || null;
+    },
+
+    chatgptNoteModel(messages) {
+      const catalog = this.chatgptCatalog();
+      const choice = this.chatgptComposerModel();
+      this._chatgptSeenModel = this._chatgptSeenModel || new Map();
+      (messages || []).forEach((msg) => {
+        if (!msg || msg.author !== "ai") return;
+        const known = catalog.find((entry) => entry.id === msg.modelMode);
+        if (known) {
+          msg.modelName = known.name;
+          msg.modelVersion = known.version;
+          return;
+        }
+        const key = msg.responseId || msg.id;
+        if (key && choice && !this._chatgptSeenModel.has(key)) this._chatgptSeenModel.set(key, choice);
+        const saved = key ? this._chatgptSeenModel.get(key) : null;
+        if (saved && !msg.modelMode) {
+          msg.modelMode = saved.id;
+          msg.modelName = saved.name;
+          msg.modelVersion = saved.version;
+        }
+      });
+    },
+
     chatgptLocationKey() {
       return location.pathname;
     },
@@ -2451,6 +2562,7 @@
       }
       const previous = this._chatgptFullChatKey === key && this._chatgptFullChat ? this._chatgptFullChat.messages : [];
       const messages = this.claudeSpliceWindow(previous, visible.messages);
+      this.chatgptNoteModel(messages);
       this._chatgptFullChat = Object.assign({}, visible, {
         messages: messages,
         messageCount: messages.filter((message) => message.author === "user").length,
@@ -2512,6 +2624,7 @@
           console.warn("ChatGPT full-thread API failed. Keeping the messages that scrolled into view.", error);
         }
         if (data && data.messages && data.messages.length) {
+          this.chatgptNoteModel(data.messages);
           this._chatgptFullChat = data;
           this._chatgptFullChatKey = key;
           UIManager.generateOutlineContent();
@@ -6187,8 +6300,10 @@
           const mode = msg.modelMode || "";
           const entry = mode ? ChatExporter.grokModelCatalog().get(mode) : null;
           record.model = mode || model;
-          if (entry && entry.name) record.modelName = entry.name;
-          if (entry && entry.version) record.modelVersion = entry.version;
+          record.modelName = (entry && entry.name) || msg.modelName || "";
+          record.modelVersion = (entry && entry.version) || msg.modelVersion || "";
+          if (!record.modelName) delete record.modelName;
+          if (!record.modelVersion) delete record.modelVersion;
         }
         if (msg._interrupted) record.interrupted = true;
         const trace = !isUser && typeof msg.thinking === "string" ? msg.thinking.trim() : "";
@@ -6845,20 +6960,28 @@
 
     grokModelsUsed(chatData) {
       const catalog = this.grokModelCatalog();
-      const ids = [];
+      const found = [];
       ((chatData && chatData.messages) || []).forEach((msg) => {
-        const id = msg && msg.modelMode;
-        if (id && ids.indexOf(id) < 0) ids.push(id);
+        const id = msg && (msg.modelMode || msg.modelName);
+        if (!id || found.some((entry) => entry.id === id)) return;
+        const known = msg.modelMode ? catalog.get(msg.modelMode) : null;
+        found.push(known || {
+          id: id,
+          name: (msg && msg.modelName) || id,
+          version: (msg && msg.modelVersion) || "",
+          badge: "",
+          description: "",
+        });
       });
-      if (!ids.length) {
-        const trigger = document.getElementById("model-select-trigger");
-        const label = trigger ? trigger.getAttribute("aria-label") || "" : "";
-        const selected = (label.match(/Model:\s*(.+)/) || [])[1];
-        if (selected) {
-          catalog.forEach((entry) => {
-            if (entry.name === selected.trim()) ids.push(entry.id);
-          });
-        }
+      if (found.length) return found;
+      const ids = [];
+      const trigger = document.getElementById("model-select-trigger");
+      const label = trigger ? trigger.getAttribute("aria-label") || "" : "";
+      const selected = (label.match(/Model:\s*(.+)/) || [])[1];
+      if (selected) {
+        catalog.forEach((entry) => {
+          if (entry.name === selected.trim()) ids.push(entry.id);
+        });
       }
       return ids.map((id) => catalog.get(id) || { id: id, name: id, version: "", badge: "", description: "" });
     },
@@ -9280,6 +9403,7 @@
           lastChatGPTKey = nextKey;
           ChatExporter._chatgptFullChat = null;
           ChatExporter._chatgptFullChatKey = null;
+          ChatExporter._chatgptSeenModel = new Map();
           ChatExporter.ensureChatGPTChat({ force: true });
         }, 1000);
       }
