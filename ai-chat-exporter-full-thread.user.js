@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.27
+// @version      3.3.30
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.27";
+  const EXPORTER_VERSION = "3.3.30";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -747,6 +747,425 @@
   const OUTLINE_TITLE_ID = "ai-chat-exporter-outline-title";
   const OUTPUT_FILE_FORMAT_DEFAULT = "{platform}_{title}_{timestampLocal}";
   const GM_OUTPUT_FILE_FORMAT = "aiChatExporter_fileFormat";
+  const UPLOAD_FILE_CAP = 8 * 1024 * 1024;
+  const UPLOAD_STORE_CAP = 32 * 1024 * 1024;
+  const UPLOAD_INDEX_KEY = "exporter-upload-index";
+  const uploadStore = new Map();
+  let uploadStoreBytes = 0;
+
+  function uploadKey(name, size, lastModified) {
+    let hash = 2166136261;
+    const text = String(name) + "\n" + String(size) + "\n" + String(lastModified);
+    for (let index = 0; index < text.length; index++) {
+      hash ^= text.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 0).toString(16) + "-" + String(size);
+  }
+
+  function readUploadIndex() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(UPLOAD_INDEX_KEY) || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (error) {
+      return [];
+    }
+  }
+
+  function writeUploadIndex(index) {
+    try {
+      localStorage.setItem(UPLOAD_INDEX_KEY, JSON.stringify(index));
+    } catch (error) {
+      // The bytes can still live for this page if storage is full.
+    }
+  }
+
+  function rememberUploadIndex(record) {
+    const index = readUploadIndex().filter((item) => item && item.key !== record.key);
+    index.push({
+      key: record.key,
+      name: record.name,
+      size: record.size,
+      lastModified: record.lastModified,
+      mediaType: record.mediaType,
+      tooLarge: record.reason === "too-large",
+    });
+    writeUploadIndex(index.slice(-200));
+  }
+
+  async function writeUploadFile(record) {
+    if (!record.bytes || !navigator.storage || !navigator.storage.getDirectory) return;
+    try {
+      const root = await navigator.storage.getDirectory();
+      const directory = await root.getDirectoryHandle("exporter-uploads", { create: true });
+      const handle = await directory.getFileHandle(record.key, { create: true });
+      const writable = await handle.createWritable();
+      await writable.write(record.bytes);
+      await writable.close();
+      rememberUploadIndex(record);
+    } catch (error) {
+      record.reason = record.reason || "file-store-failed";
+    }
+  }
+
+  function rememberUploadFile(file) {
+    if (!file || typeof file.name !== "string" || typeof file.arrayBuffer !== "function") return;
+    const key = uploadKey(file.name, file.size, file.lastModified || 0);
+    if (uploadStore.has(key)) return;
+    const record = {
+      key: key,
+      name: file.name,
+      size: file.size || 0,
+      lastModified: file.lastModified || 0,
+      mediaType: file.type || "",
+      bytes: null,
+      reason: "",
+      ready: null,
+    };
+    uploadStore.set(key, record);
+    if (record.size > UPLOAD_FILE_CAP || uploadStoreBytes + record.size > UPLOAD_STORE_CAP) {
+      record.reason = "too-large";
+      record.ready = Promise.resolve(record);
+      rememberUploadIndex(record);
+      return;
+    }
+    record.ready = file.arrayBuffer().then((buffer) => {
+      record.bytes = new Uint8Array(buffer);
+      uploadStoreBytes += record.bytes.byteLength;
+      return writeUploadFile(record).then(() => record);
+    }).catch((error) => {
+      record.reason = "read-failed";
+      record.bytes = null;
+      return record;
+    });
+  }
+
+  function rememberUploadList(fileList) {
+    if (!fileList || !fileList.length) return;
+    for (let index = 0; index < fileList.length; index++) {
+      rememberUploadFile(fileList[index]);
+    }
+  }
+
+  document.addEventListener("change", (event) => {
+    const target = event.target;
+    if (!target || !target.files) return;
+    rememberUploadList(target.files);
+  }, true);
+  document.addEventListener("drop", (event) => {
+    const transfer = event.dataTransfer;
+    if (!transfer || !transfer.files) return;
+    rememberUploadList(transfer.files);
+  }, true);
+  document.addEventListener("paste", (event) => {
+    const clipboard = event.clipboardData;
+    if (!clipboard || !clipboard.files) return;
+    rememberUploadList(clipboard.files);
+  }, true);
+
+  async function readStoredUpload(entry) {
+    const key = entry.key;
+    if (uploadStore.has(key) && uploadStore.get(key).bytes) return uploadStore.get(key);
+    if (entry.tooLarge) {
+      return {
+        key: key,
+        name: entry.name,
+        size: entry.size || 0,
+        lastModified: entry.lastModified || 0,
+        mediaType: entry.mediaType || "",
+        bytes: null,
+        reason: "too-large",
+      };
+    }
+    if (!navigator.storage || !navigator.storage.getDirectory) return null;
+    try {
+      const root = await navigator.storage.getDirectory();
+      const directory = await root.getDirectoryHandle("exporter-uploads");
+      const handle = await directory.getFileHandle(key);
+      const file = await handle.getFile();
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const record = {
+        key: key,
+        name: entry.name || file.name,
+        size: entry.size || bytes.byteLength,
+        lastModified: entry.lastModified || 0,
+        mediaType: entry.mediaType || file.type || "",
+        bytes: bytes,
+        reason: "",
+      };
+      uploadStore.set(key, record);
+      return record;
+    } catch (error) {
+      return null;
+    }
+  }
+
+  async function heldUploadRecords() {
+    document.querySelectorAll("input[type=file]").forEach((input) => {
+      rememberUploadList(input.files);
+    });
+    const pending = [];
+    uploadStore.forEach((record) => {
+      if (record.ready) pending.push(record.ready);
+    });
+    if (pending.length) {
+      await Promise.all(pending);
+    }
+    const records = [];
+    const seen = new Set();
+    uploadStore.forEach((record) => {
+      seen.add(record.key);
+      records.push(record);
+    });
+    for (const entry of readUploadIndex()) {
+      if (!entry || seen.has(entry.key)) continue;
+      const stored = await readStoredUpload(entry);
+      if (stored) records.push(stored);
+    }
+    return records;
+  }
+
+  function fileBaseName(name) {
+    const text = String(name || "").replace(/\\/g, "/");
+    const slash = text.lastIndexOf("/");
+    return (slash >= 0 ? text.slice(slash + 1) : text).trim();
+  }
+
+  function uploadHoldStatus(held, wanted) {
+    let sawOtherSize = false;
+    for (let index = 0; index < held.length; index++) {
+      const record = held[index];
+      if (!record || fileBaseName(record.name) !== fileBaseName(wanted.name)) continue;
+      if (wanted.size && record.size && record.size !== wanted.size) {
+        sawOtherSize = true;
+        continue;
+      }
+      if (record.bytes) return "found";
+      if (record.reason === "too-large") return "too-large";
+    }
+    return sawOtherSize ? "wrong-size" : "missing";
+  }
+
+  function chatUploadWants(chatData) {
+    const wants = [];
+    const seen = new Set();
+    const messages = (chatData && chatData.messages) || [];
+    for (let index = 0; index < messages.length; index++) {
+      const uploads = messages[index] && messages[index].uploads;
+      if (!Array.isArray(uploads)) continue;
+      for (let itemIndex = 0; itemIndex < uploads.length; itemIndex++) {
+        const item = uploads[itemIndex];
+        if (!item || !item.name) continue;
+        const key = fileBaseName(item.name) + "\n" + (Number(item.size) || 0);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        wants.push({
+          name: item.name,
+          size: Number(item.size) || 0,
+          mediaType: item.mediaType || "",
+        });
+      }
+    }
+    return wants;
+  }
+
+  function promptForMissingUploads(wants) {
+    return new Promise((resolve) => {
+      const scanned = [];
+      const overlay = document.createElement("div");
+      overlay.id = "export-missing-files";
+      overlay.style.cssText = [
+        "position:fixed",
+        "inset:0",
+        "z-index:2147483647",
+        "background:rgba(0,0,0,0.45)",
+        "display:flex",
+        "align-items:center",
+        "justify-content:center",
+        "font:14px sans-serif",
+      ].join(";");
+
+      const panel = document.createElement("div");
+      panel.style.cssText = [
+        "width:min(520px, calc(100vw - 32px))",
+        "max-height:min(70vh, 560px)",
+        "overflow:auto",
+        "background:#fff",
+        "color:#222",
+        "border-radius:10px",
+        "padding:16px",
+        "box-shadow:0 8px 28px rgba(0,0,0,0.28)",
+      ].join(";");
+
+      const title = document.createElement("div");
+      title.textContent = "Missing files";
+      title.style.cssText = "font-weight:700;font-size:16px;margin-bottom:8px;";
+
+      const explanation = document.createElement("p");
+      explanation.textContent = "These files were named in the chat, but this browser does not have a copy. Upload them, or scan a folder. A file is kept when the name matches. If the chat recorded a size, that has to match too. You can scan more than one folder.";
+      explanation.style.cssText = "margin:0 0 12px;line-height:1.4;";
+
+      const list = document.createElement("div");
+      list.style.cssText = "display:flex;flex-direction:column;gap:6px;margin-bottom:12px;";
+
+      const note = document.createElement("div");
+      note.style.cssText = "min-height:1.2em;color:#8a5a00;margin-bottom:8px;";
+
+      const scannedLine = document.createElement("div");
+      scannedLine.style.cssText = "color:#555;font-size:12px;margin-bottom:12px;";
+
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;";
+
+      const uploadInput = document.createElement("input");
+      uploadInput.type = "file";
+      uploadInput.multiple = true;
+      uploadInput.style.display = "none";
+
+      const folderInput = document.createElement("input");
+      folderInput.type = "file";
+      folderInput.multiple = true;
+      folderInput.setAttribute("webkitdirectory", "");
+      folderInput.setAttribute("directory", "");
+      folderInput.style.display = "none";
+
+      const buttonStyle = "height:32px;padding:0 12px;border-radius:6px;border:none;font-weight:600;cursor:pointer;";
+      const uploadButton = document.createElement("button");
+      uploadButton.type = "button";
+      uploadButton.textContent = "Upload";
+      uploadButton.style.cssText = buttonStyle + "background:#5b3f87;color:#fff;";
+      const scanButton = document.createElement("button");
+      scanButton.type = "button";
+      scanButton.textContent = "Scan folder";
+      scanButton.style.cssText = buttonStyle + "background:#5b3f87;color:#fff;";
+      const continueButton = document.createElement("button");
+      continueButton.type = "button";
+      continueButton.textContent = "Continue";
+      continueButton.style.cssText = buttonStyle + "background:#1e7e34;color:#fff;";
+      const cancelButton = document.createElement("button");
+      cancelButton.type = "button";
+      cancelButton.textContent = "Cancel";
+      cancelButton.style.cssText = buttonStyle + "background:#eee;color:#222;";
+
+      const statusText = {
+        found: "found",
+        missing: "missing",
+        "wrong-size": "a file with this name has a different size",
+        "too-large": "over 8 MB, left out",
+      };
+
+      const paint = async () => {
+        const held = await heldUploadRecords();
+        list.textContent = "";
+        for (let index = 0; index < wants.length; index++) {
+          const wanted = wants[index];
+          const status = uploadHoldStatus(held, wanted);
+          const row = document.createElement("div");
+          const sizeText = wanted.size ? wanted.size + " bytes" : "size not recorded";
+          row.textContent = fileBaseName(wanted.name) + " — " + sizeText + " — " + statusText[status];
+          row.style.cssText = "padding:6px 8px;border-radius:6px;background:"
+            + (status === "found" ? "#e8f5e9" : "#fff6e0") + ";";
+          list.appendChild(row);
+        }
+        scannedLine.textContent = scanned.length
+          ? "Scanned: " + scanned.join(", ")
+          : "Scanned: none";
+      };
+
+      const consider = async (fileList, folderName) => {
+        const notes = [];
+        for (let index = 0; index < fileList.length; index++) {
+          const file = fileList[index];
+          const base = fileBaseName(file.webkitRelativePath || file.name);
+          const named = wants.filter((wanted) => fileBaseName(wanted.name) === base);
+          if (!named.length) continue;
+          const sized = named.filter((wanted) => !wanted.size || wanted.size === file.size);
+          if (!sized.length) {
+            notes.push(base + " is " + file.size + " bytes. The chat recorded " + named[0].size + ".");
+            continue;
+          }
+          rememberUploadFile(file);
+        }
+        if (folderName && scanned.indexOf(folderName) === -1) scanned.push(folderName);
+        note.textContent = notes.join(" ");
+        await paint();
+      };
+
+      uploadButton.onclick = () => uploadInput.click();
+      scanButton.onclick = () => folderInput.click();
+      uploadInput.onchange = () => {
+        const files = Array.from(uploadInput.files || []);
+        uploadInput.value = "";
+        if (files.length) consider(files, "");
+      };
+      folderInput.onchange = () => {
+        const files = Array.from(folderInput.files || []);
+        folderInput.value = "";
+        if (!files.length) return;
+        const relative = files[0].webkitRelativePath || "";
+        const folderName = relative.split("/")[0] || "folder";
+        consider(files, folderName);
+      };
+
+      const close = (proceed) => {
+        document.removeEventListener("keydown", onKey);
+        overlay.remove();
+        resolve(proceed);
+      };
+      const onKey = (event) => {
+        if (event.key === "Escape") close(false);
+      };
+      continueButton.onclick = () => close(true);
+      cancelButton.onclick = () => close(false);
+
+      actions.appendChild(uploadButton);
+      actions.appendChild(scanButton);
+      actions.appendChild(continueButton);
+      actions.appendChild(cancelButton);
+      panel.appendChild(title);
+      panel.appendChild(explanation);
+      panel.appendChild(list);
+      panel.appendChild(note);
+      panel.appendChild(scannedLine);
+      panel.appendChild(actions);
+      panel.appendChild(uploadInput);
+      panel.appendChild(folderInput);
+      overlay.appendChild(panel);
+      (document.documentElement || document.body).appendChild(overlay);
+      document.addEventListener("keydown", onKey);
+      paint();
+    });
+  }
+
+  function uploadKind(name, mediaType, bytes) {
+    const type = String(mediaType || "").toLowerCase();
+    if (type.indexOf("image/") === 0 && type !== "image/svg+xml") return "image";
+    const extension = String(name || "").toLowerCase().split(".").pop();
+    const textExtension = {
+      txt: true, md: true, markdown: true, json: true, jsonl: true, csv: true,
+      tsv: true, js: true, jsx: true, ts: true, tsx: true, py: true, rs: true,
+      go: true, java: true, c: true, h: true, cpp: true, hpp: true, html: true,
+      css: true, xml: true, yml: true, yaml: true, toml: true, sh: true, sql: true,
+      log: true, svg: true, ini: true, cfg: true, rb: true, php: true, lua: true,
+    };
+    const textualType = type.indexOf("text/") === 0
+      || type.indexOf("json") !== -1
+      || type.indexOf("xml") !== -1
+      || type.indexOf("javascript") !== -1;
+    if (!textualType && !textExtension[extension]) return type.indexOf("image/") === 0 ? "image" : "binary";
+    if (bytes) {
+      const sample = Math.min(bytes.byteLength, 8192);
+      for (let index = 0; index < sample; index++) {
+        if (bytes[index] === 0) return "binary";
+      }
+      try {
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch (error) {
+        return "binary";
+      }
+    }
+    return "text";
+  }
   const GM_CONTROLS_HORIZONTAL_POSITION = "aiChatExporter_horizontalPosition";
   const GM_CONTROLS_VERTICAL_POSITION = "aiChatExporter_verticalPosition";
   const GM_CONTROLS_CHAT_TITLE_PREFIX = "aiChatExporter_chatTitlePrefix";
@@ -1456,7 +1875,9 @@
     let offset = 0;
     for (const file of files) {
       const nameBytes = encoder.encode(file.name);
-      const dataBytes = encoder.encode(file.text);
+      const dataBytes = file.bytes instanceof Uint8Array
+        ? file.bytes
+        : encoder.encode(file.text || "");
       const crc = crc32(dataBytes);
       const local = new Uint8Array(30 + nameBytes.length + dataBytes.length);
       const localView = new DataView(local.buffer);
@@ -2178,15 +2599,26 @@
         if (!author) continue;
 
         const parts = [];
+        const uploads = [];
         const seenParts = new Set();
+        const seenUploads = new Set();
         for (const block of sourceMessage.blocks || []) {
+          const file = block && block.file && block.file.meta;
+          if (file && file.name && !seenUploads.has(file.name)) {
+            seenUploads.add(file.name);
+            uploads.push({
+              name: String(file.name),
+              size: Number(file.size || file.fileSize || 0) || 0,
+              mediaType: file.contentType || file.mimeType || file.type || "",
+            });
+          }
           const part = this.kimiBlockText(block);
           if (!part || seenParts.has(part)) continue;
           seenParts.add(part);
           parts.push(part);
         }
         const body = parts.join("\n\n").trim();
-        if (!body) continue;
+        if (!body && !uploads.length) continue;
 
         messages.push({
           id: `${author}-${chatIndex}-${sourceMessage.id || messages.length}`,
@@ -2195,6 +2627,7 @@
           contentHtml: null,
           contentMarkdown: body,
           contentText: body,
+          uploads: uploads,
           parentResponseId: sourceMessage.parentId || "",
           timestamp: sourceMessage.createTime
             ? new Date(sourceMessage.createTime)
@@ -2826,6 +3259,41 @@
       return text.trim();
     },
 
+    grokUploadList(resp) {
+      const records = [];
+      const seen = new Set();
+      const add = (name, size, mediaType) => {
+        const clean = String(name || "").trim();
+        if (!clean || seen.has(clean)) return;
+        seen.add(clean);
+        records.push({
+          name: clean,
+          size: Number(size) || 0,
+          mediaType: String(mediaType || ""),
+        });
+      };
+      for (const meta of [].concat(
+        resp.fileAttachmentsMetadata || [],
+        resp.fileAttachmentAssetMetadata || []
+      )) {
+        if (!meta) continue;
+        add(
+          meta.fileName || meta.name,
+          meta.fileSizeBytes || meta.fileSize || meta.size,
+          meta.fileMimeType || meta.mimeType || meta.contentType
+        );
+      }
+      for (const attachment of resp.imageAttachments || []) {
+        if (!attachment || typeof attachment === "string") continue;
+        add(
+          attachment.fileName || attachment.name,
+          attachment.fileSizeBytes || attachment.size,
+          attachment.mimeType || attachment.contentType || "image/*"
+        );
+      }
+      return records;
+    },
+
     grokAuthor(sender) {
       const role = String(sender || "").toLowerCase();
       if (role === "human" || role === "user") return "user";
@@ -2942,6 +3410,7 @@
           contentHtml: null,
           contentMarkdown: body,
           contentText: body,
+          uploads: this.grokUploadList(resp),
           partial: !!resp.partial,
           parentResponseId: resp.parentResponseId || "",
           _apiMessage: rawMessage,
@@ -3941,6 +4410,33 @@
       return messageTexts.join("\n").trim();
     },
 
+    openWebUIUploadList(message) {
+      const records = [];
+      const seen = new Set();
+      const files = []
+        .concat((message && message.files) || [])
+        .concat((message && message.fileAttachments) || []);
+      for (const file of files) {
+        if (!file || typeof file === "string") {
+          if (typeof file === "string" && file && !seen.has(file)) {
+            seen.add(file);
+            records.push({ name: file, size: 0, mediaType: "" });
+          }
+          continue;
+        }
+        const nested = file.file && typeof file.file === "object" ? file.file : null;
+        const name = file.name || file.filename || (nested && (nested.filename || nested.name)) || "";
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        records.push({
+          name: String(name),
+          size: Number(file.size || (nested && nested.size) || 0) || 0,
+          mediaType: String(file.type || (nested && nested.type) || file.content_type || ""),
+        });
+      }
+      return records;
+    },
+
     openWebUIContentText(content) {
       if (typeof content === "string") {
         return content.trim();
@@ -4225,6 +4721,7 @@
           contentHtml: null,
           contentMarkdown: body,
           contentText: body,
+          uploads: this.openWebUIUploadList(message),
           timestamp: new Date(this.openWebUITimestamp(message.timestamp)),
           originalIndex: pairIndex,
         });
@@ -4494,6 +4991,177 @@
       return {
         output: JSON.stringify(jsonOutput, null, 2),
         fileName: fileName,
+      };
+    },
+
+    async formatToTrain(chatData, turndownServiceInstance) {
+      const markdown = ChatExporter.formatToMarkdown(chatData, turndownServiceInstance);
+      const model = chatData.author || CURRENT_PLATFORM;
+      const held = await heldUploadRecords();
+      const wants = chatUploadWants(chatData);
+      const needsPrompt = wants.some((wanted) => uploadHoldStatus(held, wanted) !== "found");
+      if (needsPrompt) {
+        const proceed = await promptForMissingUploads(wants);
+        if (!proceed) return null;
+      }
+      const ready = await heldUploadRecords();
+      const claimed = new Set();
+      const claimHeld = (wanted) => {
+        for (const record of ready) {
+          if (claimed.has(record.key) || !record.bytes) continue;
+          if (fileBaseName(record.name) !== fileBaseName(wanted.name)) continue;
+          if (wanted.size && record.size && record.size !== wanted.size) continue;
+          claimed.add(record.key);
+          return record;
+        }
+        return null;
+      };
+      const usedZipNames = new Set();
+      const zipPathFor = (name) => {
+        const cleaned = String(name || "file").replace(/[\\/:*?"<>|]/g, "_").trim() || "file";
+        let candidate = cleaned;
+        let suffix = 2;
+        while (usedZipNames.has(candidate)) {
+          const dot = cleaned.lastIndexOf(".");
+          candidate = dot > 0
+            ? cleaned.slice(0, dot) + "-" + suffix + cleaned.slice(dot)
+            : cleaned + "-" + suffix;
+          suffix += 1;
+        }
+        usedZipNames.add(candidate);
+        return "files/" + candidate;
+      };
+      const describeUpload = (wanted) => {
+        const heldRecord = claimHeld(wanted);
+        const rawBytes = heldRecord && heldRecord.bytes;
+        const mediaType = (heldRecord && heldRecord.mediaType) || wanted.mediaType || "";
+        const kind = uploadKind(wanted.name, mediaType, rawBytes);
+        const described = {
+          name: wanted.name,
+          mediaType: mediaType,
+          bytes: heldRecord ? heldRecord.size : (wanted.size || 0),
+          kind: kind,
+          stored: !!rawBytes,
+        };
+        if (!rawBytes) {
+          described.reason = (heldRecord && heldRecord.reason) || "not-held";
+          return described;
+        }
+        described.path = zipPathFor(wanted.name);
+        described.zipBytes = rawBytes;
+        if (kind === "text") {
+          described.content = new TextDecoder("utf-8", { fatal: false }).decode(rawBytes);
+        }
+        return described;
+      };
+      const uploadsFor = (msg, content) => {
+        const wanted = Array.isArray(msg.uploads) ? msg.uploads.slice() : [];
+        const seen = new Set(wanted.map((item) => item && item.name).filter(Boolean));
+        if (msg.author === "user") {
+          for (const record of ready) {
+            if (!record.name || record.name.length < 3 || seen.has(record.name)) continue;
+            if (String(content || "").indexOf(record.name) === -1) continue;
+            wanted.push({
+              name: record.name,
+              size: record.size,
+              mediaType: record.mediaType,
+            });
+            seen.add(record.name);
+          }
+        }
+        return wanted.filter((item) => item && item.name).map(describeUpload);
+      };
+      const publicFile = (file) => {
+        const copy = {
+          name: file.name,
+          mediaType: file.mediaType,
+          bytes: file.bytes,
+          kind: file.kind,
+          stored: file.stored,
+        };
+        if (file.path) copy.path = file.path;
+        if (file.reason) copy.reason = file.reason;
+        if (typeof file.content === "string") copy.content = file.content;
+        return copy;
+      };
+      const fileNote = (file) => {
+        if (file.kind === "text" && typeof file.content === "string") {
+          return "[file " + file.name + "]\n" + file.content;
+        }
+        return "[file " + file.name + "]";
+      };
+      const messages = [];
+      const turns = [];
+      const zipFiles = [];
+      let pendingUser = "";
+      let pendingFiles = [];
+      chatData.messages.forEach((msg) => {
+        const isUser = msg.author === "user";
+        let content = isUser
+          ? (msg.contentText || "")
+          : ChatExporter.markdownForMessage(msg, turndownServiceInstance);
+        const files = uploadsFor(msg, content);
+        for (const file of files) {
+          if (file.zipBytes) {
+            zipFiles.push({ name: file.path, bytes: file.zipBytes });
+          }
+        }
+        if (isUser && files.length) {
+          const notes = files.map(fileNote).join("\n\n");
+          content = content ? content + "\n\n" + notes : notes;
+        }
+        const record = {
+          role: isUser ? "user" : "assistant",
+          content: content,
+        };
+        if (!isUser) record.model = model;
+        if (msg._interrupted) record.interrupted = true;
+        if (files.length) record.files = files.map(publicFile);
+        messages.push(record);
+        if (isUser) {
+          pendingUser = pendingUser ? pendingUser + "\n\n" + content : content;
+          pendingFiles = pendingFiles.concat(files.map(publicFile));
+          return;
+        }
+        turns.push({
+          input: pendingUser,
+          files: pendingFiles,
+          outputs: [{
+            model: model,
+            content: content,
+            interrupted: msg._interrupted === true,
+          }],
+        });
+        pendingUser = "";
+        pendingFiles = [];
+      });
+      const dataset = {
+        schema: 1,
+        source: {
+          platform: model,
+          title: chatData.title,
+          url: chatData.threadUrl,
+          exportedAt: chatData.exportedAt.toISOString(),
+          exporter: EXPORTER_VERSION,
+          incomplete: chatData._incomplete === true,
+        },
+        messages: messages,
+        turns: turns,
+      };
+      const trainLine = JSON.stringify({
+        messages: messages.map((message) => ({
+          role: message.role,
+          content: message.content,
+        })),
+      }) + "\n";
+      const base = markdown.fileName.replace(/\.md$/i, "");
+      return {
+        zipName: base + ".zip",
+        files: [
+          { name: markdown.fileName, text: markdown.output },
+          { name: base + ".train.jsonl", text: trainLine },
+          { name: base + ".dataset.json", text: JSON.stringify(dataset, null, 2) },
+        ].concat(zipFiles),
       };
     },
 
@@ -5048,6 +5716,7 @@
         const buttons = [
           document.getElementById("export-markdown-btn"),
           document.getElementById("export-json-btn"),
+          document.getElementById("export-menu-btn"),
         ].filter(Boolean);
         const previousLabels = buttons.map((button) => button.textContent);
         buttons.forEach((button) => {
@@ -5084,6 +5753,7 @@
         const buttons = [
           document.getElementById("export-markdown-btn"),
           document.getElementById("export-json-btn"),
+          document.getElementById("export-menu-btn"),
         ].filter(Boolean);
         const previousLabels = buttons.map((button) => button.textContent);
         buttons.forEach((button) => {
@@ -5113,6 +5783,7 @@
         const buttons = [
           document.getElementById("export-markdown-btn"),
           document.getElementById("export-json-btn"),
+          document.getElementById("export-menu-btn"),
         ].filter(Boolean);
         const previousLabels = buttons.map((button) => button.textContent);
         buttons.forEach((button) => {
@@ -5267,7 +5938,6 @@
       ChatExporter.setupTurndownRules(turndownServiceInstance);
 
       if (format === "markdown") {
-        // Pass the filtered chat data to formatToMarkdown
         const markdownResult = ChatExporter.formatToMarkdown(
           chatDataForExport,
           turndownServiceInstance
@@ -5276,7 +5946,6 @@
         fileName = markdownResult.fileName;
         mimeType = "text/markdown;charset=utf-8";
       } else if (format === "json") {
-        // Pass the filtered chat data to formatToJSON
         const jsonResult = ChatExporter.formatToJSON(
           chatDataForExport,
           turndownServiceInstance
@@ -5284,6 +5953,12 @@
         fileOutput = jsonResult.output;
         fileName = jsonResult.fileName;
         mimeType = "application/json;charset=utf-8";
+      } else if (format === "train") {
+        const train = await ChatExporter.formatToTrain(chatDataForExport, turndownServiceInstance);
+        if (!train) return;
+        fileOutput = exporterBuildZip(train.files);
+        fileName = train.zipName;
+        mimeType = "application/zip";
       } else {
         alert("Invalid export format selected.");
         return;
@@ -5557,13 +6232,90 @@
       container.appendChild(dragHandle);
 
       // --- 3. Markdown Button ---
+      const exportWrap = document.createElement("span");
+      exportWrap.id = "export-md-wrap";
+      Utils.applyStyles(exportWrap, {
+        position: "relative",
+        display: "inline-flex",
+        alignItems: "stretch",
+      });
+
       const markdownButton = document.createElement("button");
       markdownButton.id = "export-markdown-btn";
-      markdownButton.textContent = "↓ Export MD";
-      markdownButton.title = `${EXPORT_BUTTON_TITLE_PREFIX}: Export to Markdown`;
-      Utils.applyStyles(markdownButton, BUTTON_BASE_PROPS);
-      markdownButton.onclick = () => ChatExporter.initiateExport("markdown");
-      container.appendChild(markdownButton);
+      markdownButton.textContent = "Export";
+      markdownButton.title = "Save a zip with the markdown record and the training files.";
+      Utils.applyStyles(markdownButton, {
+        ...BUTTON_BASE_PROPS,
+        borderRadius: "6px 0 0 6px",
+      });
+      markdownButton.onclick = () => ChatExporter.initiateExport("train");
+
+      const exportMenuButton = document.createElement("button");
+      exportMenuButton.id = "export-menu-btn";
+      exportMenuButton.type = "button";
+      exportMenuButton.textContent = "▾";
+      exportMenuButton.title = "Export markdown only.";
+      exportMenuButton.setAttribute("aria-label", "Export markdown");
+      exportMenuButton.setAttribute("aria-expanded", "false");
+      Utils.applyStyles(exportMenuButton, {
+        ...BUTTON_BASE_PROPS,
+        padding: "0 8px",
+        borderRadius: "0 6px 6px 0",
+        borderLeft: "1px solid rgba(255,255,255,0.35)",
+      });
+
+      const exportMenu = document.createElement("div");
+      exportMenu.id = "export-md-menu";
+      exportMenu.hidden = true;
+      Utils.applyStyles(exportMenu, {
+        position: "absolute",
+        left: "0",
+        bottom: "100%",
+        marginBottom: "4px",
+        backgroundColor: "#ffffff",
+        border: "1px solid #ddd",
+        borderRadius: "6px",
+        boxShadow: "0 2px 8px rgba(0,0,0,0.2)",
+        zIndex: "10000",
+        minWidth: "140px",
+      });
+
+      const markdownOnlyButton = document.createElement("button");
+      markdownOnlyButton.id = "export-markdown-only-btn";
+      markdownOnlyButton.type = "button";
+      markdownOnlyButton.textContent = "Export MD";
+      markdownOnlyButton.title = "The markdown file only, same as before.";
+      Utils.applyStyles(markdownOnlyButton, {
+        ...BUTTON_BASE_PROPS,
+        width: "100%",
+        borderRadius: "6px",
+        backgroundColor: "#ffffff",
+        color: "#222222",
+        justifyContent: "flex-start",
+        padding: "0 12px",
+      });
+      markdownOnlyButton.onclick = (event) => {
+        event.stopPropagation();
+        exportMenu.hidden = true;
+        exportMenuButton.setAttribute("aria-expanded", "false");
+        ChatExporter.initiateExport("markdown");
+      };
+      exportMenu.appendChild(markdownOnlyButton);
+
+      exportMenuButton.onclick = (event) => {
+        event.stopPropagation();
+        exportMenu.hidden = !exportMenu.hidden;
+        exportMenuButton.setAttribute("aria-expanded", exportMenu.hidden ? "false" : "true");
+      };
+      document.addEventListener("click", () => {
+        exportMenu.hidden = true;
+        exportMenuButton.setAttribute("aria-expanded", "false");
+      });
+
+      exportWrap.appendChild(markdownButton);
+      exportWrap.appendChild(exportMenuButton);
+      exportWrap.appendChild(exportMenu);
+      container.appendChild(exportWrap);
 
       // --- 4. JSON Button ---
       const jsonButton = document.createElement("button");
@@ -6668,10 +7420,10 @@
 
         if (isInput) return;
 
-        // Alt + M -> Export Markdown
+        // Alt + M -> Export the training zip
         if (e.altKey && e.code === "KeyM") {
           e.preventDefault();
-          ChatExporter.initiateExport("markdown");
+          ChatExporter.initiateExport("train");
         }
 
         // Alt + J -> Export JSON
