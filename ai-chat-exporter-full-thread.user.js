@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.38
+// @version      3.3.39
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.38";
+  const EXPORTER_VERSION = "3.3.39";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -4068,6 +4068,26 @@
       return cutIndex;
     },
 
+    // A bubble often starts after a fence line, because the fence is not
+    // visible text. Cutting there used to drop the opening ``` and leave the
+    // closing one, which flips every fence after it.
+    grokUnclosedFences(prefix) {
+      const stack = [];
+      for (const line of String(prefix || "").split("\n")) {
+        const match = line.match(/^(`{3,}|~{3,})(.*)$/);
+        if (!match) continue;
+        const mark = match[1];
+        const info = match[2] || "";
+        const top = stack[stack.length - 1];
+        if (top && info.trim() === "" && mark[0] === top.mark[0] && mark.length >= top.mark.length) {
+          stack.pop();
+          continue;
+        }
+        stack.push({ mark: mark, line: line });
+      }
+      return stack.map((item) => item.line).join("\n");
+    },
+
     _grokKeptBubbles: new Map(),
 
     grokResponseElementId(element) {
@@ -4204,13 +4224,15 @@
         );
         if (!cleaned) continue;
         if (this.grokBubbleCut(sliced, domText) !== 0) continue;
-        msg.contentMarkdown = cleaned;
-        msg.contentText = cleaned;
+        const openers = this.grokUnclosedFences(raw.slice(0, cut));
+        const kept = openers ? openers + "\n" + cleaned : cleaned;
+        msg.contentMarkdown = kept;
+        msg.contentText = kept;
         msg._textSource = "bubble";
         msg._bubbleSeen = true;
         this._grokKeptBubbles.set(msg.responseId, {
           raw: raw,
-          cleaned: cleaned,
+          cleaned: kept,
           seen: true,
           cut: cut,
           domLen: domLen,
