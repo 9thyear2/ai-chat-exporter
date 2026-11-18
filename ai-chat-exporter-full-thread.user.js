@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.37
+// @version      3.3.38
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.37";
+  const EXPORTER_VERSION = "3.3.38";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -3570,7 +3570,7 @@
         }
       }
       if (!blocks.length) return "";
-      return "**Thoughts**\n\n" + blocks.join("\n\n");
+      return blocks.join("\n\n");
     },
 
     grokCleanMessage(resp) {
@@ -3639,9 +3639,6 @@
         }
         if (lines.length) text += `\n\n**Sources**\n\n${lines.join("\n")}`;
       }
-
-      const thoughts = this.grokThoughtMarkdown(resp);
-      if (thoughts) text = text ? thoughts + "\n\n" + text : thoughts;
 
       return text.trim();
     },
@@ -3785,7 +3782,8 @@
         const content = this.grokCleanMessage(
           Object.assign({}, resp, { message: rawMessage })
         );
-        if (!content) {
+        const thinking = author === "ai" ? this.grokThoughtMarkdown(resp) : "";
+        if (!content && !thinking) {
           // Keep an empty user turn so the following reply stays with its question.
           if (author !== "user") continue;
         }
@@ -3797,6 +3795,7 @@
           contentHtml: null,
           contentMarkdown: body,
           contentText: body,
+          thinking: thinking,
           uploads: this.grokUploadList(resp),
           partial: !!resp.partial,
           parentResponseId: resp.parentResponseId || "",
@@ -5282,7 +5281,7 @@
      * @param {TurndownService} turndownServiceInstance - Configured TurndownService.
      * @returns {{output: string, fileName: string}} Markdown string and filename.
      */
-    formatToMarkdown(chatData, turndownServiceInstance) {
+    formatToMarkdown(chatData, turndownServiceInstance, includeThoughts) {
       let toc = "";
       let content = "";
       let exportChatIndex = 0; // Initialize to 0 for sequential user message numbering
@@ -5302,13 +5301,18 @@
             msg.contentText.replace(/\n/g, "\n> ") +
             "\n\n";
         } else {
-          const markdownContent = ChatExporter.markdownForMessage(
+          let markdownContent = ChatExporter.markdownForMessage(
             msg,
             turndownServiceInstance
           );
+          const trace = includeThoughts && typeof msg.thinking === "string" ? msg.thinking.trim() : "";
+          if (trace) {
+            markdownContent = markdownContent
+              ? "**Thoughts**\n\n" + trace + "\n\n" + markdownContent
+              : "**Thoughts**\n\n" + trace;
+          }
           content += markdownContent + "\n\n" + MARKDOWN_BACK_TO_TOP_LINK;
         }
-        // Removed the incorrect increment logic from here
       });
 
       const localTime = Utils.formatLocalTime(chatData.exportedAt);
@@ -5334,7 +5338,10 @@
         chatData.tags,
         "md"
       );
-      return { output: finalOutput, fileName: fileName };
+      return {
+        output: finalOutput,
+        fileName: includeThoughts ? fileName.replace(/\.md$/i, ".thoughts.md") : fileName,
+      };
     },
 
     /**
@@ -5359,13 +5366,17 @@
         exporter: EXPORTER_VERSION,
         date: chatData.exportedAt.toISOString(),
         url: chatData.threadUrl,
-        messages: chatData.messages.map((msg) => ({
-          id: msg.responseId
-            ? `${msg.author}-${msg.responseId}`
-            : msg.id.split("-").slice(0, 2).join("-"),
-          author: msg.author,
-          content: processMessageContent(msg),
-        })),
+        messages: chatData.messages.map((msg) => {
+          const record = {
+            id: msg.responseId
+              ? `${msg.author}-${msg.responseId}`
+              : msg.id.split("-").slice(0, 2).join("-"),
+            author: msg.author,
+            content: processMessageContent(msg),
+          };
+          if (msg.thinking && String(msg.thinking).trim()) record.thinking = String(msg.thinking).trim();
+          return record;
+        }),
       };
 
       const fileName = Utils.formatFileName(
@@ -5384,7 +5395,8 @@
     async formatToTrain(chatData, turndownServiceInstance) {
       UIManager.setExportStatus("Writing the markdown", 0.55);
       await new Promise((resolve) => setTimeout(resolve, 0));
-      const markdown = ChatExporter.formatToMarkdown(chatData, turndownServiceInstance);
+      const markdown = ChatExporter.formatToMarkdown(chatData, turndownServiceInstance, false);
+      const markdownWithThoughts = ChatExporter.formatToMarkdown(chatData, turndownServiceInstance, true);
       const model = chatData.author || CURRENT_PLATFORM;
       const reportRead = (label, ratio) => (done, total, name) => {
         UIManager.setExportStatus(
@@ -5519,6 +5531,8 @@
         };
         if (!isUser) record.model = model;
         if (msg._interrupted) record.interrupted = true;
+        const trace = !isUser && typeof msg.thinking === "string" ? msg.thinking.trim() : "";
+        if (trace) record.thinking = trace;
         if (files.length) record.files = files.map(publicFile);
         messages.push(record);
         if (isUser) {
@@ -5532,6 +5546,7 @@
           outputs: [{
             model: model,
             content: content,
+            thinking: trace,
             interrupted: msg._interrupted === true,
           }],
         });
@@ -5552,16 +5567,21 @@
         turns: turns,
       };
       const trainLine = JSON.stringify({
-        messages: messages.map((message) => ({
-          role: message.role,
-          content: message.content,
-        })),
+        messages: messages.map((message) => {
+          const answer = message.content || "";
+          const trace = message.thinking || "";
+          return {
+            role: message.role,
+            content: trace ? "<think>\n" + trace + "\n</think>\n\n" + answer : answer,
+          };
+        }),
       }) + "\n";
       const base = markdown.fileName.replace(/\.md$/i, "");
       return {
         zipName: base + ".zip",
         files: [
           { name: markdown.fileName, text: markdown.output },
+          { name: markdownWithThoughts.fileName, text: markdownWithThoughts.output },
           { name: base + ".train.jsonl", text: trainLine },
           { name: base + ".dataset.json", text: JSON.stringify(dataset, null, 2) },
         ].concat(zipFiles),
@@ -6356,13 +6376,20 @@
       if (format === "markdown") {
         UIManager.setExportStatus("Writing the markdown", 0.7);
         await new Promise((resolve) => setTimeout(resolve, 0));
-        const markdownResult = ChatExporter.formatToMarkdown(
+        const plain = ChatExporter.formatToMarkdown(
           chatDataForExport,
-          turndownServiceInstance
+          turndownServiceInstance,
+          false
         );
-        fileOutput = markdownResult.output;
-        fileName = markdownResult.fileName;
-        mimeType = "text/markdown;charset=utf-8";
+        const withThoughts = ChatExporter.formatToMarkdown(
+          chatDataForExport,
+          turndownServiceInstance,
+          true
+        );
+        Utils.downloadFile(plain.fileName, plain.output, "text/markdown;charset=utf-8");
+        Utils.downloadFile(withThoughts.fileName, withThoughts.output, "text/markdown;charset=utf-8");
+        settle("Saved " + plain.fileName + " and " + withThoughts.fileName, true);
+        return;
       } else if (format === "json") {
         UIManager.setExportStatus("Writing the JSON", 0.7);
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -6833,7 +6860,7 @@
       markdownOnlyButton.id = "export-markdown-only-btn";
       markdownOnlyButton.type = "button";
       markdownOnlyButton.textContent = "Export MD";
-      markdownOnlyButton.title = "The markdown file only, same as before.";
+      markdownOnlyButton.title = "Two markdown files: one with the thought trace, one without.";
       Utils.applyStyles(markdownOnlyButton, {
         ...BUTTON_BASE_PROPS,
         width: "100%",
