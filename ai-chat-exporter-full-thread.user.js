@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.46
+// @version      3.3.47
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.46";
+  const EXPORTER_VERSION = "3.3.47";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -2251,65 +2251,281 @@
      * @returns {object|null} The standardized chat data, or null.
      */
     extractChatGPTChatData(doc) {
-      const articles = [...doc.querySelectorAll(CHATGPT_ARTICLE_SELECTOR)];
-      if (articles.length === 0) return null;
+      const root = doc || document;
+      let nodes = [...root.querySelectorAll("[data-chatgpt-search-unit-key]")];
+      if (!nodes.length) nodes = [...root.querySelectorAll(CHATGPT_ARTICLE_SELECTOR)];
+      if (!nodes.length) {
+        return this._chatgptFullChatKey === this.chatgptLocationKey() ? this._chatgptFullChat : null;
+      }
 
-      let title =
-        doc.title.replace(CHATGPT_TITLE_REPLACE_TEXT, "").trim() ||
-        DEFAULT_CHAT_TITLE;
+      const title = (root.title || DEFAULT_CHAT_TITLE).replace(CHATGPT_TITLE_REPLACE_TEXT, "").trim() || DEFAULT_CHAT_TITLE;
       const messages = [];
       let chatIndex = 1;
-
-      for (const article of articles) {
-        const turnType = article.getAttribute("data-turn");
-        const header =
-          article.querySelector(CHATGPT_HEADER_SELECTOR)?.textContent?.trim() ||
-          "";
-
-        const isUser =
-          turnType === "user" ||
-          header.toLowerCase().includes(CHATGPT_USER_MESSAGE_INDICATOR);
+      nodes.forEach((node) => {
+        const unit = node.getAttribute("data-chatgpt-search-unit-key") || "";
+        const roleNode = node.querySelector("[data-conversation-role]");
+        const role = (roleNode && roleNode.getAttribute("data-conversation-role")) || (unit.endsWith(":user") ? "user" : (unit.endsWith(":assistant") ? "assistant" : ""));
+        const turnType = node.getAttribute("data-turn") || "";
+        const header = (node.querySelector(CHATGPT_HEADER_SELECTOR) || {}).textContent || "";
+        const isUser = role === "user" || turnType === "user" || header.toLowerCase().indexOf(CHATGPT_USER_MESSAGE_INDICATOR) >= 0;
         const author = isUser ? "user" : "ai";
-
-        // CRITICAL FIX: Target exactly the content container to ignore action buttons
-        const contentTarget = article.querySelector(
-          ".markdown, .whitespace-pre-wrap"
-        );
-        const contentHtml = contentTarget || article;
-
-        const contentText = contentHtml.innerText.trim();
-
-        if (!contentText) continue;
-
-        const messageId = `${author}-${chatIndex}-${Date.now()}-${Math.random()
-          .toString(36)
-          .substring(2, 9)}`;
-
+        const contentTarget = isUser
+          ? node.querySelector("[data-user-message-bubble], .whitespace-pre-wrap")
+          : node.querySelector("[data-markdown-text-style='assistant-message'], .markdown, .whitespace-pre-wrap");
+        const contentHtml = contentTarget || node;
+        const contentText = (contentHtml.innerText || "").trim();
+        if (!contentText) return;
+        const responseId = this.chatgptNodeId(node);
         messages.push({
-          id: messageId,
+          id: author + "-" + chatIndex + "-" + (responseId || messages.length),
+          responseId: responseId,
           author: author,
-          contentHtml: contentHtml, // Pass the clean container to Turndown
+          contentHtml: contentHtml,
           contentText: contentText,
+          thinking: "",
+          modelMode: "",
+          uploads: [],
           timestamp: new Date(),
           originalIndex: chatIndex,
         });
-
-        if (!isUser) chatIndex++;
+        if (!isUser) chatIndex += 1;
+      });
+      if (!messages.length) {
+        return this._chatgptFullChatKey === this.chatgptLocationKey() ? this._chatgptFullChat : null;
       }
-
-      const _parsedTitle = Utils.parseChatTitleAndTags(title);
-
-      return {
+      const parsed = Utils.parseChatTitleAndTags(title);
+      return this.chatgptRememberDom({
         _raw_title: title,
-        title: _parsedTitle.title,
-        tags: _parsedTitle.tags,
+        _source: "dom",
+        title: parsed.title || DEFAULT_CHAT_TITLE,
+        tags: parsed.tags,
         author: CURRENT_PLATFORM,
         messages: messages,
-        messageCount: messages.filter((m) => m.author === "user").length,
+        messageCount: messages.filter((message) => message.author === "user").length,
+        exportedAt: new Date(),
+        exporterVersion: EXPORTER_VERSION,
+        threadUrl: Utils.getCleanUrl(),
+      });
+    },
+
+    chatgptNodeId(node) {
+      const raw = (node && (node.getAttribute("data-chatgpt-search-message-ids") || node.getAttribute("data-message-id"))) || "";
+      const match = String(raw).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+      return match ? match[0] : "";
+    },
+
+    chatgptLocationKey() {
+      return location.pathname;
+    },
+
+    chatgptChatId() {
+      const match = location.pathname.match(/\/(?:c|share)\/([0-9a-f-]{36})/i);
+      return match ? match[1] : "";
+    },
+
+    async chatgptRequestJson(path) {
+      const response = await fetch(path, {
+        credentials: "include",
+        headers: { Accept: "application/json" },
+      });
+      if (!response.ok) return null;
+      const type = response.headers.get("content-type") || "";
+      if (type.indexOf("json") === -1) return null;
+      return response.json();
+    },
+
+    chatgptBranch(data) {
+      const mapping = (data && data.mapping) || (data && data.conversation && data.conversation.mapping);
+      if (!mapping) return [];
+      let id = data.current_node || data.currentNode || (data.conversation && data.conversation.current_node) || "";
+      if (!id) {
+        const ends = Object.keys(mapping).filter((key) => {
+          const node = mapping[key];
+          return node && (!node.children || !node.children.length);
+        });
+        id = ends[0] || "";
+      }
+      const chain = [];
+      const guard = new Set();
+      while (id && mapping[id] && !guard.has(id)) {
+        guard.add(id);
+        chain.push(mapping[id]);
+        id = mapping[id].parent || "";
+      }
+      return chain.reverse();
+    },
+
+    chatgptParts(message) {
+      const content = (message && message.content) || {};
+      const kind = String(content.content_type || "").toLowerCase();
+      const texts = [];
+      const thoughts = [];
+      const pushText = (value) => {
+        const text = String(value || "").trim();
+        if (text) texts.push(text);
+      };
+      const pushThought = (value) => {
+        const text = String(value || "").trim();
+        if (text && thoughts.indexOf(text) < 0) thoughts.push(text);
+      };
+      const parts = Array.isArray(content.parts) ? content.parts : [];
+      parts.forEach((part) => {
+        if (typeof part === "string") {
+          if (kind === "thoughts" || kind === "reasoning_recap") pushThought(part);
+          else pushText(part);
+          return;
+        }
+        if (!part || typeof part !== "object") return;
+        const partKind = String(part.content_type || part.type || "").toLowerCase();
+        if (partKind === "thoughts" || partKind === "reasoning" || partKind === "reasoning_recap") {
+          pushThought(part.text || part.summary || part.content);
+          return;
+        }
+        if (typeof part.text === "string") pushText(part.text);
+      });
+      return { text: texts.join("\n\n"), thinking: thoughts.join("\n\n") };
+    },
+
+    chatgptChatFromApi(data) {
+      const records = this.chatgptBranch(data);
+      if (!records.length) return null;
+      const messages = [];
+      let chatIndex = 1;
+      records.forEach((node) => {
+        const message = node && node.message;
+        if (!message) return;
+        const role = String((message.author && message.author.role) || "").toLowerCase();
+        const author = role === "user" ? "user" : (role === "assistant" ? "ai" : "");
+        if (!author) return;
+        const parts = this.chatgptParts(message);
+        if (!parts.text && !parts.thinking) return;
+        const responseId = String(message.id || node.id || "");
+        const metadata = message.metadata || {};
+        const uploads = [];
+        [].concat(metadata.attachments || []).forEach((file) => {
+          if (!file || !file.name) return;
+          uploads.push({
+            name: String(file.name),
+            size: Number(file.size || 0) || 0,
+            mediaType: String(file.mime_type || file.mimeType || ""),
+          });
+        });
+        messages.push({
+          id: author + "-" + chatIndex + "-" + (responseId || messages.length),
+          responseId: responseId,
+          author: author,
+          contentHtml: null,
+          contentMarkdown: parts.text,
+          contentText: parts.text,
+          thinking: author === "ai" ? parts.thinking : "",
+          modelMode: author === "ai" ? String(metadata.model_slug || metadata.resolved_model_slug || "") : "",
+          uploads: uploads,
+          timestamp: message.create_time ? new Date(message.create_time * 1000) : new Date(),
+          originalIndex: chatIndex,
+        });
+        if (author === "ai") chatIndex += 1;
+      });
+      if (!messages.length) return null;
+      const rawTitle = String(data.title || document.title || DEFAULT_CHAT_TITLE).replace(CHATGPT_TITLE_REPLACE_TEXT, "").trim();
+      const parsed = Utils.parseChatTitleAndTags(rawTitle);
+      return {
+        _raw_title: rawTitle,
+        _source: "api",
+        title: parsed.title || DEFAULT_CHAT_TITLE,
+        tags: parsed.tags,
+        author: CURRENT_PLATFORM,
+        messages: messages,
+        messageCount: messages.filter((message) => message.author === "user").length,
         exportedAt: new Date(),
         exporterVersion: EXPORTER_VERSION,
         threadUrl: Utils.getCleanUrl(),
       };
+    },
+
+    chatgptRememberDom(visible) {
+      const key = this.chatgptLocationKey();
+      if (!visible) return this._chatgptFullChatKey === key ? this._chatgptFullChat : null;
+      if (this._chatgptFullChat && this._chatgptFullChatKey === key && this._chatgptFullChat._source === "api") {
+        this.scheduleChatGPTFullLoad();
+        return this._chatgptFullChat;
+      }
+      const previous = this._chatgptFullChatKey === key && this._chatgptFullChat ? this._chatgptFullChat.messages : [];
+      const messages = this.claudeSpliceWindow(previous, visible.messages);
+      this._chatgptFullChat = Object.assign({}, visible, {
+        messages: messages,
+        messageCount: messages.filter((message) => message.author === "user").length,
+        _source: "dom",
+      });
+      this._chatgptFullChatKey = key;
+      this.scheduleChatGPTFullLoad();
+      return this._chatgptFullChat;
+    },
+
+    chatgptCacheCoversDom() {
+      if (!this._chatgptFullChat || this._chatgptFullChat._source !== "api") return false;
+      if (this._chatgptFullChatKey !== this.chatgptLocationKey()) return false;
+      const known = new Set(this._chatgptFullChat.messages.map((msg) => msg.responseId).filter(Boolean));
+      const visibleIds = [...document.querySelectorAll("[data-chatgpt-search-unit-key], " + CHATGPT_ARTICLE_SELECTOR)]
+        .map((node) => this.chatgptNodeId(node))
+        .filter(Boolean);
+      if (!visibleIds.length) return true;
+      const hits = visibleIds.filter((id) => known.has(id)).length;
+      if (!hits && known.size) return true;
+      return hits === visibleIds.length;
+    },
+
+    async fetchChatGPTChatFromApi() {
+      const id = this.chatgptChatId();
+      if (!id) return null;
+      const share = /\/share\//.test(location.pathname);
+      const path = share
+        ? "/backend-api/share/" + encodeURIComponent(id)
+        : "/backend-api/conversation/" + encodeURIComponent(id);
+      const data = await this.chatgptRequestJson(path);
+      return data ? this.chatgptChatFromApi(data) : null;
+    },
+
+    _chatgptFullChat: null,
+    _chatgptFullChatKey: null,
+    _chatgptLoadPromise: null,
+    _chatgptLoadKey: null,
+    _chatgptRefreshTimer: null,
+
+    scheduleChatGPTFullLoad() {
+      if (CURRENT_PLATFORM !== CHATGPT) return;
+      if (this.chatgptCacheCoversDom()) return;
+      clearTimeout(this._chatgptRefreshTimer);
+      this._chatgptRefreshTimer = setTimeout(() => {
+        this.ensureChatGPTChat({ force: false });
+      }, 700);
+    },
+
+    async ensureChatGPTChat({ force = false } = {}) {
+      const key = this.chatgptLocationKey();
+      if (!force && this.chatgptCacheCoversDom()) return this._chatgptFullChat;
+      if (this._chatgptLoadPromise && this._chatgptLoadKey === key) return this._chatgptLoadPromise;
+      const run = (async () => {
+        let data = null;
+        try {
+          data = await this.fetchChatGPTChatFromApi();
+        } catch (error) {
+          console.warn("ChatGPT full-thread API failed. Keeping the messages that scrolled into view.", error);
+        }
+        if (data && data.messages && data.messages.length) {
+          this._chatgptFullChat = data;
+          this._chatgptFullChatKey = key;
+          UIManager.generateOutlineContent();
+          if (UIManager.renderPriorExports) UIManager.renderPriorExports();
+        }
+        return this._chatgptFullChatKey === key ? this._chatgptFullChat : null;
+      })();
+      this._chatgptLoadKey = key;
+      this._chatgptLoadPromise = run;
+      try {
+        return await run;
+      } finally {
+        if (this._chatgptLoadPromise === run) this._chatgptLoadPromise = null;
+      }
     },
 
     /**
@@ -6788,6 +7004,7 @@
     chatForPriorMatch() {
       const usable = (chat) => chat && chat.messages && chat.messages.length;
       if (CURRENT_PLATFORM === GROK && usable(this._grokFullChat)) return this._grokFullChat;
+      if (CURRENT_PLATFORM === CHATGPT && usable(this._chatgptFullChat)) return this._chatgptFullChat;
       if (CURRENT_PLATFORM === CLAUDE && usable(this._claudeFullChat)) return this._claudeFullChat;
       if (CURRENT_PLATFORM === OPEN_WEBUI && usable(this._openWebUIChat)) return this._openWebUIChat;
       if (usable(this._currentChatData)) return this._currentChatData;
@@ -6956,6 +7173,23 @@
         if (!loaded || loaded._source !== "api") {
           alert(
             "Claude didn't return the full thread, so this file only has the messages that scrolled onto the screen. Scroll the chat once from top to bottom, then export again."
+          );
+        }
+      }
+
+      if (CURRENT_PLATFORM === CHATGPT) {
+        let loaded = null;
+        try {
+          loaded = await ChatExporter.ensureChatGPTChat({ force: true });
+        } catch (error) {
+          console.error("Could not load the ChatGPT chat.", error);
+        }
+        if (loaded && loaded.messages && loaded.messages.length) {
+          ChatExporter._currentChatData = loaded;
+        }
+        if (!loaded || loaded._source !== "api") {
+          alert(
+            "ChatGPT didn't return the full thread, so this file only has the messages that scrolled onto the screen. Scroll the chat once from top to bottom, then export again."
           );
         }
       }
@@ -8062,7 +8296,8 @@
         ((CURRENT_PLATFORM === GROK ||
           CURRENT_PLATFORM === OPEN_WEBUI ||
           CURRENT_PLATFORM === KIMI ||
-          CURRENT_PLATFORM === CLAUDE) &&
+          CURRENT_PLATFORM === CLAUDE ||
+          CURRENT_PLATFORM === CHATGPT) &&
           !ChatExporter.sameMessageBodies(
             freshChatData,
             ChatExporter._currentChatData
@@ -9034,6 +9269,18 @@
           ChatExporter._claudeFullChat = null;
           ChatExporter._claudeFullChatKey = null;
           ChatExporter.ensureClaudeChat({ force: true });
+        }, 1000);
+      }
+
+      if (CURRENT_PLATFORM === CHATGPT) {
+        let lastChatGPTKey = ChatExporter.chatgptLocationKey();
+        setInterval(() => {
+          const nextKey = ChatExporter.chatgptLocationKey();
+          if (nextKey === lastChatGPTKey) return;
+          lastChatGPTKey = nextKey;
+          ChatExporter._chatgptFullChat = null;
+          ChatExporter._chatgptFullChatKey = null;
+          ChatExporter.ensureChatGPTChat({ force: true });
         }, 1000);
       }
 
