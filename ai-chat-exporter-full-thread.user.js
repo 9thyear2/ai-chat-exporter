@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.36
+// @version      3.3.37
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.36";
+  const EXPORTER_VERSION = "3.3.37";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -3490,6 +3490,89 @@
       return out.trim();
     },
 
+    grokFence(lang, text) {
+      const body = String(text || "").replace(/\s+$/, "");
+      let mark = "```";
+      while (body.includes(mark)) mark += "`";
+      return mark + lang + "\n" + body + "\n" + mark;
+    },
+
+    grokToolCardMarkdown(card) {
+      if (!card) return "";
+      if (card.editFile && card.editFile.args) {
+        const args = card.editFile.args;
+        const path = args.filePath || "file";
+        const removed = String(args.oldString || "").split("\n").map((line) => "-" + line);
+        const added = String(args.newString || "").split("\n").map((line) => "+" + line);
+        return "Edited `" + path + "`\n\n" + this.grokFence("diff", removed.concat(added).join("\n"));
+      }
+      if (card.bash && card.bash.args) {
+        const args = card.bash.args;
+        const title = args.description || "Ran a command";
+        return title + "\n\n" + this.grokFence("bash", args.command || "");
+      }
+      if (card.readFile && card.readFile.args) {
+        const args = card.readFile.args;
+        const where = args.offset || args.limit
+          ? " (from " + (args.offset || 0) + ", " + (args.limit || "the rest") + " lines)"
+          : "";
+        return "Read `" + (args.filePath || "file") + "`" + where;
+      }
+      if (card.grep && card.grep.args) {
+        const args = card.grep.args;
+        const where = args.path ? " in `" + args.path + "`" : "";
+        return "Searched" + where + " for `" + (args.pattern || "") + "`";
+      }
+      if (card.listDir && card.listDir.args) {
+        return "Listed `" + (card.listDir.args.targetDirectory || "") + "`";
+      }
+      if (card.webSearch && card.webSearch.args) {
+        return "Searched the web for `" + (card.webSearch.args.query || "") + "`";
+      }
+      if (card.browsePage && card.browsePage.args) {
+        return "Opened `" + (card.browsePage.args.url || "") + "`";
+      }
+      if (card.mcp) {
+        const name = card.mcp.toolName || "tool";
+        const raw = card.mcp.toolArgsJson || "";
+        return "Called `" + name + "`" + (raw ? "\n\n" + this.grokFence("json", raw) : "");
+      }
+      return "";
+    },
+
+    grokThoughtMarkdown(resp) {
+      const steps = resp && resp.steps;
+      if (!Array.isArray(steps) || !steps.length) return "";
+      const blocks = [];
+      for (const step of steps) {
+        const tags = step && step.tags || [];
+        if (tags.includes("header")) {
+          const text = (step.text || []).join(" ").replace(/\s+/g, " ").trim();
+          if (text && text !== "Thinking about your request") blocks.push("- " + text);
+          continue;
+        }
+        if (tags.includes("tool_usage_card")) {
+          for (const card of step.toolUsageCards || []) {
+            const rendered = this.grokToolCardMarkdown(card);
+            if (rendered) blocks.push(rendered);
+          }
+          continue;
+        }
+        if (tags.includes("raw_function_result")) {
+          const results = step.webSearchResults || [];
+          const lines = [];
+          for (const result of results) {
+            if (!result || !result.url) continue;
+            const title = String(result.title || result.url).replace(/\s+/g, " ").trim();
+            lines.push("- [" + title + "](" + result.url + ")");
+          }
+          if (lines.length) blocks.push(lines.join("\n"));
+        }
+      }
+      if (!blocks.length) return "";
+      return "**Thoughts**\n\n" + blocks.join("\n\n");
+    },
+
     grokCleanMessage(resp) {
       let text = this.grokResponseText(resp);
       const hadCitation = /<grok:render\b/i.test(text);
@@ -3556,6 +3639,9 @@
         }
         if (lines.length) text += `\n\n**Sources**\n\n${lines.join("\n")}`;
       }
+
+      const thoughts = this.grokThoughtMarkdown(resp);
+      if (thoughts) text = text ? thoughts + "\n\n" + text : thoughts;
 
       return text.trim();
     },
