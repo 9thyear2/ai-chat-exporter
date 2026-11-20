@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.48
+// @version      3.3.49
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.48";
+  const EXPORTER_VERSION = "3.3.49";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -2171,23 +2171,47 @@
       return (crc ^ 0xffffffff) >>> 0;
     };
     const encoder = new TextEncoder();
+    const dosStamp = (modified) => {
+      const when = typeof modified === "number" && modified > 0 ? new Date(modified) : new Date();
+      let year = when.getFullYear();
+      if (year < 1980) year = 1980;
+      if (year > 2107) year = 2107;
+      return {
+        time: (when.getHours() << 11) | (when.getMinutes() << 5) | (when.getSeconds() >> 1),
+        date: ((year - 1980) << 9) | ((when.getMonth() + 1) << 5) | when.getDate(),
+      };
+    };
+    const named = new Set(files.map((file) => file.name));
+    const withFolders = [];
+    files.forEach((file) => {
+      const parts = String(file.name || "").split("/");
+      let dir = "";
+      for (let index = 0; index < parts.length - 1; index++) {
+        dir += parts[index] + "/";
+        if (named.has(dir)) continue;
+        named.add(dir);
+        withFolders.push({ name: dir, text: "" });
+      }
+    });
+    const entries = withFolders.concat(files);
     const locals = [];
     const centrals = [];
     let offset = 0;
-    for (const file of files) {
+    for (const file of entries) {
       const nameBytes = encoder.encode(file.name);
       const dataBytes = file.bytes instanceof Uint8Array
         ? file.bytes
         : encoder.encode(file.text || "");
       const crc = crc32(dataBytes);
+      const stamp = dosStamp(file.modified);
       const local = new Uint8Array(30 + nameBytes.length + dataBytes.length);
       const localView = new DataView(local.buffer);
       localView.setUint32(0, 0x04034b50, true);
       localView.setUint16(4, 20, true);
       localView.setUint16(6, 0x0800, true);
       localView.setUint16(8, 0, true);
-      localView.setUint16(10, 0, true);
-      localView.setUint16(12, 0, true);
+      localView.setUint16(10, stamp.time, true);
+      localView.setUint16(12, stamp.date, true);
       localView.setUint32(14, crc, true);
       localView.setUint32(18, dataBytes.length, true);
       localView.setUint32(22, dataBytes.length, true);
@@ -2203,8 +2227,8 @@
       centralView.setUint16(6, 20, true);
       centralView.setUint16(8, 0x0800, true);
       centralView.setUint16(10, 0, true);
-      centralView.setUint16(12, 0, true);
-      centralView.setUint16(14, 0, true);
+      centralView.setUint16(12, stamp.time, true);
+      centralView.setUint16(14, stamp.date, true);
       centralView.setUint32(16, crc, true);
       centralView.setUint32(20, dataBytes.length, true);
       centralView.setUint32(24, dataBytes.length, true);
@@ -2225,8 +2249,8 @@
     endView.setUint32(0, 0x06054b50, true);
     endView.setUint16(4, 0, true);
     endView.setUint16(6, 0, true);
-    endView.setUint16(8, files.length, true);
-    endView.setUint16(10, files.length, true);
+    endView.setUint16(8, entries.length, true);
+    endView.setUint16(10, entries.length, true);
     endView.setUint32(12, centralSize, true);
     endView.setUint32(16, offset, true);
     endView.setUint16(20, 0, true);
@@ -6227,6 +6251,7 @@
         }
         described.path = zipPathFor(wanted.name);
         described.zipBytes = rawBytes;
+        described.modified = heldRecord.lastModified || 0;
         if (kind === "text") {
           described.content = new TextDecoder("utf-8", { fatal: false }).decode(rawBytes);
         }
@@ -6281,7 +6306,7 @@
         const files = uploadsFor(msg, content);
         for (const file of files) {
           if (file.zipBytes) {
-            zipFiles.push({ name: file.path, bytes: file.zipBytes });
+            zipFiles.push({ name: file.path, bytes: file.zipBytes, modified: file.modified || 0 });
           }
         }
         if (isUser && files.length) {
