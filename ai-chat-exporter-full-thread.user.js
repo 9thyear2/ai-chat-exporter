@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.49
+// @version      3.3.50
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.49";
+  const EXPORTER_VERSION = "3.3.50";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -4402,6 +4402,35 @@
         return best;
       };
 
+      // An edited question is a second root with the same parent. The page
+      // shows one of them ("2 / 2") and leaves the other unmounted, so the
+      // other one must not be a reply the matcher waits for.
+      const domIds = new Set();
+      if (typeof document !== "undefined" && document.querySelectorAll) {
+        document.querySelectorAll("div[id^='response-']").forEach((el) => {
+          const id = this.grokResponseElementId(el);
+          if (id && byId.has(id)) domIds.add(id);
+        });
+      }
+      let focusId = "";
+      try {
+        focusId = new URL(location.href).searchParams.get("rid") || "";
+      } catch (error) {
+        focusId = "";
+      }
+      if (focusId && !byId.has(focusId)) focusId = "";
+
+      const branchScore = (resp, seen = new Set()) => {
+        if (!resp || seen.has(resp.responseId)) return 0;
+        seen.add(resp.responseId);
+        let score = domIds.has(resp.responseId) ? 2 : 0;
+        if (resp.responseId === focusId) score += 1;
+        for (const child of children.get(resp.responseId) || []) {
+          score += branchScore(child, seen);
+        }
+        return score;
+      };
+
       const pickChild = (kids) => {
         const finished = kids.filter((child) => !child.partial);
         const pool = finished.length ? finished : kids;
@@ -4409,7 +4438,9 @@
           .slice()
           .sort(
             (left, right) =>
-              latestTime(right) - latestTime(left) || byTime(left, right)
+              branchScore(right) - branchScore(left) ||
+              latestTime(right) - latestTime(left) ||
+              byTime(left, right)
           )[0];
       };
 
@@ -4417,6 +4448,18 @@
         .filter((resp) => !resp.parentResponseId || !byId.has(resp.parentResponseId))
         .sort(byTime);
       if (!roots.length) return timeOrdered;
+
+      const siblingGroups = new Map();
+      roots.forEach((root) => {
+        const key = root.parentResponseId || "";
+        if (!siblingGroups.has(key)) siblingGroups.set(key, []);
+        siblingGroups.get(key).push(root);
+      });
+      const starts = [];
+      siblingGroups.forEach((group) => {
+        starts.push(group.length === 1 ? group[0] : pickChild(group));
+      });
+      starts.sort(byTime);
 
       const walkFrom = (start) => {
         const chain = [];
@@ -4435,7 +4478,7 @@
       // cannot land between a question and its reply.
       const emitted = new Set();
       const ordered = [];
-      for (const start of roots) {
+      for (const start of starts) {
         for (const node of walkFrom(start)) {
           if (emitted.has(node.responseId)) continue;
           emitted.add(node.responseId);
