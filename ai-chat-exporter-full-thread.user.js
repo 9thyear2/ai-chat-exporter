@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.51
+// @version      3.3.52
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.51";
+  const EXPORTER_VERSION = "3.3.52";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -4915,11 +4915,15 @@
           continue;
         }
         if (!domText) {
-          // The turn is mounted, but the answer node is hidden and empty.
-          // There is no bubble text to line up. The saved reply stands.
+          // The turn is mounted and the page is not showing an answer.
+          // A hidden empty box, or a bubble whose only text is the "Grok"
+          // label, has nothing to line up. The saved reply stands.
           const node = document.getElementById("response-" + msg.responseId);
           const md = node && node.querySelector(GROK_CONTENT_SELECTOR);
-          if (md && md.closest(".hidden")) {
+          const visible = node
+            ? (node.innerText || "").replace(/\bGrok\b/g, "").replace(/\s+/g, " ").trim()
+            : "";
+          if (node && (!visible || (md && md.closest(".hidden")))) {
             msg._bubbleSeen = true;
             this._grokKeptBubbles.set(msg.responseId, {
               raw: raw,
@@ -5022,9 +5026,27 @@
         badge.style.borderColor = "#c3e6cb";
         return;
       }
-      badge.textContent = "scroll to match " + progress.matched + "/" + progress.total;
-      badge.title =
-        "Scroll the chat yourself. A reply is kept when its bubble matches. This page will not jump.";
+      const missing = (chat && chat.messages ? chat.messages : []).filter(
+        (msg) =>
+          msg &&
+          msg.author === "ai" &&
+          !msg.partial &&
+          !msg._bubbleSeen &&
+          msg._textSource !== "bubble"
+      );
+      const hint = missing
+        .map((msg) => (msg.contentText || msg.contentMarkdown || "").replace(/\s+/g, " ").trim())
+        .filter(Boolean)[0] || "";
+      const short = hint ? hint.slice(0, 42) : "";
+      badge.textContent =
+        "scroll to match " +
+        progress.matched +
+        "/" +
+        progress.total +
+        (short ? " · " + short : "");
+      badge.title = short
+        ? "Still unmatched: " + hint.slice(0, 180)
+        : "Scroll the chat yourself. A reply is kept when its bubble matches. This page will not jump.";
       badge.style.color = "#8a5a00";
       badge.style.backgroundColor = "#fff6e0";
       badge.style.borderColor = "#f0d9a0";
