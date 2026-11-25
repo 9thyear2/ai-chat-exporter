@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.50
+// @version      3.3.51
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.50";
+  const EXPORTER_VERSION = "3.3.51";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -4914,7 +4914,22 @@
           });
           continue;
         }
-        if (!domText) continue;
+        if (!domText) {
+          // The turn is mounted, but the answer node is hidden and empty.
+          // There is no bubble text to line up. The saved reply stands.
+          const node = document.getElementById("response-" + msg.responseId);
+          const md = node && node.querySelector(GROK_CONTENT_SELECTOR);
+          if (md && md.closest(".hidden")) {
+            msg._bubbleSeen = true;
+            this._grokKeptBubbles.set(msg.responseId, {
+              raw: raw,
+              seen: true,
+              cut: 0,
+              domLen: 0,
+            });
+          }
+          continue;
+        }
         const prev = this._grokKeptBubbles.get(msg.responseId);
         const domLen = domText.length;
         if (prev && prev.domLen && domLen < prev.domLen - 40) continue;
