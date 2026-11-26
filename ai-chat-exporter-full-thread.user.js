@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.53
+// @version      3.3.55
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -17,9 +17,6 @@
 // @match        https://search.brave.com/ask*
 // @connect      www.kimi.ai
 // @connect      kimi.ai
-// Open WebUI is self-hosted. The matches below cover localhost, loopback,
-// homelab names, and private LAN addresses. For any other host, add a match
-// line for that site in this header.
 // @match        http://localhost/*
 // @match        https://localhost/*
 // @match        http://127.0.0.1/*
@@ -49,9 +46,13 @@
 // @connect      *
 // @run-at       document-start
 // @noframes
-// Update URLs intentionally omitted so Tampermonkey does not replace this
-// full-thread build with the Greasy Fork 3.1.0 release.
 // ==/UserScript==
+
+// Open WebUI is self-hosted. The matches above cover localhost, loopback,
+// homelab names, and private LAN addresses. For any other host, add a match
+// line for that site in the header.
+// Update URLs are omitted so Tampermonkey does not replace this full-thread
+// build with the Greasy Fork 3.1.0 release.
 
 (function () {
   "use strict";
@@ -734,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.53";
+  const EXPORTER_VERSION = "3.3.55";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1536,10 +1537,11 @@
       }
 
       GM_setValue(GM_CONTROLS_HORIZONTAL_POSITION, finalVal);
-      if (isValid)
+      if (isValid) {
         alert(
           `Horizontal position set to ${finalVal}px. Please refresh to apply.`
         );
+      }
     }
   });
 
@@ -1569,10 +1571,11 @@
       }
 
       GM_setValue(GM_CONTROLS_VERTICAL_POSITION, finalVal);
-      if (isValid)
+      if (isValid) {
         alert(
           `Vertical position set to ${finalVal}px. Please refresh to apply.`
         );
+      }
     }
   });
 
@@ -2285,6 +2288,8 @@
     return zipBytes;
   }
 
+const bigIntegerConstructor = window.BigInt;
+
 function sevenCrc32(bytes) {
   let crc = 0xffffffff;
   for (let index = 0; index < bytes.length; index++) {
@@ -2310,7 +2315,7 @@ function sevenPushUint32(buffer, value) {
 }
 
 function sevenPushRealUint64(buffer, value) {
-  let rest = BigInt(value);
+  let rest = bigIntegerConstructor(value);
   for (let index = 0; index < 8; index++) {
     buffer.push(Number(rest & 0xffn));
     rest >>= 8n;
@@ -2318,7 +2323,7 @@ function sevenPushRealUint64(buffer, value) {
 }
 
 function sevenPushUint64(buffer, value) {
-  const number = BigInt(value);
+  const number = bigIntegerConstructor(value);
   if (number < 0x80n) {
     sevenPushByte(buffer, Number(number));
     return;
@@ -2374,11 +2379,11 @@ function sevenPushUtf16Name(buffer, name) {
 }
 
 function sevenFileTime(unixMilliseconds) {
-  return BigInt(unixMilliseconds) * 10000n + 116444736000000000n;
+  return bigIntegerConstructor(unixMilliseconds) * 10000n + 116444736000000000n;
 }
 
 async function sevenDeflateRaw(bytes) {
-  const stream = new CompressionStream("deflate-raw");
+  const stream = new window.CompressionStream("deflate-raw");
   const writer = stream.writable.getWriter();
   const reader = stream.readable.getReader();
   const chunks = [];
@@ -2550,18 +2555,18 @@ function sevenReadUint64(bytes, offset) {
   const count = first === 0xfe ? 7 : extra;
   let value = 0n;
   for (let index = 0; index < count; index++) {
-    value += BigInt(bytes[offset + 1 + index]) << BigInt(8 * index);
+    value += bigIntegerConstructor(bytes[offset + 1 + index]) << bigIntegerConstructor(8 * index);
   }
   if (first < 0xfe) {
-    const high = BigInt(first & (mask - 1));
-    value += high << BigInt(8 * count);
+    const high = bigIntegerConstructor(first & (mask - 1));
+    value += high << bigIntegerConstructor(8 * count);
   }
   return { value: Number(value), offset: offset + 1 + count };
 }
 
 function sevenReadRealUint64(bytes, offset) {
   let value = 0n;
-  for (let index = 0; index < 8; index++) value += BigInt(bytes[offset + index]) << BigInt(8 * index);
+  for (let index = 0; index < 8; index++) value += bigIntegerConstructor(bytes[offset + index]) << bigIntegerConstructor(8 * index);
   return { value: value, offset: offset + 8 };
 }
 
@@ -2599,7 +2604,7 @@ function sevenReadUtf16(bytes, offset) {
 }
 
 async function sevenInflateRaw(bytes) {
-  const stream = new DecompressionStream("deflate-raw");
+  const stream = new window.DecompressionStream("deflate-raw");
   const writer = stream.writable.getWriter();
   const reader = stream.readable.getReader();
   const chunks = [];
@@ -4013,9 +4018,10 @@ async function exporterRead7z(bytes) {
             }
           }
           if (!next) {
+            const parentId = current.id;
             next =
               sourceMessages.find(
-                (sourceMessage) => sourceMessage && sourceMessage.parentId === current.id
+                (sourceMessage) => sourceMessage && sourceMessage.parentId === parentId
               ) || null;
           }
           current = next;
@@ -5189,6 +5195,14 @@ async function exporterRead7z(bytes) {
      * not replace the saved text.
      */
     grokBubbleCut(apiText, domText) {
+      const fenceLanguages = new Set();
+      const fencePattern = /```+([A-Za-z0-9_+#.-]{1,32})/g;
+      const savedForFences = String(apiText || "");
+      let fenceMatch = fencePattern.exec(savedForFences);
+      while (fenceMatch) {
+        fenceLanguages.add(fenceMatch[1].toLowerCase());
+        fenceMatch = fencePattern.exec(savedForFences);
+      }
       const removeCodeBlockChrome = (value) => {
         const withoutCitation = String(value || "")
           .replace(/^[ \t]*\d+:\d+:\S+[ \t]*$/gm, "")
@@ -5197,9 +5211,14 @@ async function exporterRead7z(bytes) {
           /(?:^|\n)[ \t]*[A-Za-z0-9_+#.-]{1,32}[ \t]*(?=\n[ \t]*(?:Copy|Copied|Wrap|Collapse|Run|Show more|Show less|Copy code)[ \t]*(?:\n|$))/gi,
           ""
         );
-        return withoutLanguageLine.replace(
+        const withoutButtons = withoutLanguageLine.replace(
           /^[ \t]*(?:Copy|Copied|Wrap|Collapse|Run|Show more|Show less|Copy code)[ \t]*$/gim,
           ""
+        );
+        if (!fenceLanguages.size) return withoutButtons;
+        return withoutButtons.replace(
+          /^[ \t]*([A-Za-z0-9_+#.-]{1,32})[ \t]*$/gm,
+          (line, word) => (fenceLanguages.has(word.toLowerCase()) ? "" : line)
         );
       };
       const blankLinesTheBubbleOmits = (value) =>
@@ -7176,7 +7195,7 @@ async function exporterRead7z(bytes) {
           }
           // Always add a newline after each list item for separation
           return listItemMarkdown + "\n";
-        }.bind(turndownServiceInstance),
+        },
       });
 
       if (CURRENT_PLATFORM === CLAUDE) {
@@ -10115,10 +10134,10 @@ async function exporterRead7z(bytes) {
   // --- Script Initialization ---
   const onBraveSearch =
     HOSTNAME === "search.brave.com" || HOSTNAME.endsWith(".search.brave.com");
-  if (typeof globalThis !== "undefined" && globalThis.__EXPORTER_TEST_HOOK__) {
-    globalThis.__chatExporter = ChatExporter;
-    globalThis.__exporterBuild7z = exporterBuild7z;
-    globalThis.__exporterRead7z = exporterRead7z;
+  if (window.__EXPORTER_TEST_HOOK__) {
+    window.__chatExporter = ChatExporter;
+    window.__exporterBuild7z = exporterBuild7z;
+    window.__exporterRead7z = exporterRead7z;
   } else if (onBraveSearch && CURRENT_PLATFORM !== BRAVE) {
     // Regular Brave results. Stay out of the way until an Ask page loads.
   } else {
