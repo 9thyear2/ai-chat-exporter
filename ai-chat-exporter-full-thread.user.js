@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.52
-// @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a zip of the page, console, storage, and capped response bodies. No scrolling.
+// @version      3.3.53
+// @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
 // @license      MIT License
@@ -734,7 +734,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.52";
+  const EXPORTER_VERSION = "3.3.53";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1055,7 +1055,14 @@
     return (slash >= 0 ? text.slice(slash + 1) : text).trim();
   }
 
+  function wantKey(wanted) {
+    return fileBaseName(wanted && wanted.name) + "\n" + (Number(wanted && wanted.size) || 0);
+  }
+
+  const uploadExcludedWantKeys = new Set();
+
   function uploadHoldStatus(held, wanted) {
+    if (wanted && uploadExcludedWantKeys.has(wantKey(wanted))) return "excluded";
     let sawOtherSize = false;
     let fallback = "";
     for (let index = 0; index < held.length; index++) {
@@ -1133,7 +1140,7 @@
       title.style.cssText = "font-weight:700;font-size:16px;margin-bottom:8px;";
 
       const explanation = document.createElement("p");
-      explanation.textContent = "These files were named in the chat, but this browser does not have a copy. Upload them, or scan a folder. A scan reads that folder only, not folders inside it. A file is kept when the name matches. If the chat recorded a size, that has to match too. You can scan more than one folder.";
+      explanation.textContent = "These files were named in the chat, but this browser does not have a copy. Upload them, or scan a folder. A scan reads that folder only, not folders inside it. A file is kept when the name matches. If the chat recorded a size, that has to match too. Uncheck a file to leave it out of the export. You can scan more than one folder.";
       explanation.style.cssText = "margin:0 0 12px;line-height:1.4;";
 
       const list = document.createElement("div");
@@ -1231,16 +1238,29 @@
         for (let index = 0; index < wants.length; index++) {
           const wanted = wants[index];
           const status = uploadHoldStatus(held, wanted);
+          const included = !uploadExcludedWantKeys.has(wantKey(wanted));
           const row = document.createElement("div");
           const sizeText = wanted.size ? wanted.size + " bytes" : "size not recorded";
-          row.style.cssText = "display:flex;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;background:"
-            + (status === "found" ? "#e8f5e9" : "#fff6e0") + ";";
+          row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;background:"
+            + (!included ? "#f4f4f4" : status === "found" ? "#e8f5e9" : "#fff6e0") + ";";
+          const include = document.createElement("input");
+          include.type = "checkbox";
+          include.checked = included;
+          include.title = "Uncheck to leave this file out of the export.";
+          include.style.cssText = "flex:0 0 auto;cursor:pointer;";
           const name = document.createElement("span");
           name.textContent = fileBaseName(wanted.name) + " — " + sizeText;
-          name.style.cssText = "min-width:0;overflow-wrap:anywhere;";
+          name.style.cssText = "min-width:0;overflow-wrap:anywhere;flex:1;";
           const mark = document.createElement("span");
-          mark.textContent = statusText[status];
+          mark.textContent = included ? statusText[status] : "excluded";
           mark.style.cssText = "white-space:nowrap;font-weight:700;";
+          include.onchange = () => {
+            const key = wantKey(wanted);
+            if (include.checked) uploadExcludedWantKeys.delete(key);
+            else uploadExcludedWantKeys.add(key);
+            paint();
+          };
+          row.appendChild(include);
           row.appendChild(name);
           row.appendChild(mark);
           list.appendChild(row);
@@ -2264,6 +2284,466 @@
     }
     return zipBytes;
   }
+
+function sevenCrc32(bytes) {
+  let crc = 0xffffffff;
+  for (let index = 0; index < bytes.length; index++) {
+    crc ^= bytes[index];
+    for (let bit = 0; bit < 8; bit++) {
+      const mask = -(crc & 1);
+      crc = (crc >>> 1) ^ (0xedb88320 & mask);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function sevenPushByte(buffer, value) {
+  buffer.push(value & 0xff);
+}
+
+function sevenPushBytes(buffer, bytes) {
+  for (let index = 0; index < bytes.length; index++) buffer.push(bytes[index]);
+}
+
+function sevenPushUint32(buffer, value) {
+  buffer.push(value & 0xff, (value >>> 8) & 0xff, (value >>> 16) & 0xff, (value >>> 24) & 0xff);
+}
+
+function sevenPushRealUint64(buffer, value) {
+  let rest = BigInt(value);
+  for (let index = 0; index < 8; index++) {
+    buffer.push(Number(rest & 0xffn));
+    rest >>= 8n;
+  }
+}
+
+function sevenPushUint64(buffer, value) {
+  const number = BigInt(value);
+  if (number < 0x80n) {
+    sevenPushByte(buffer, Number(number));
+    return;
+  }
+  if (number > 0xffffffffffffffn) {
+    sevenPushByte(buffer, 0xff);
+    sevenPushRealUint64(buffer, number);
+    return;
+  }
+  const byteLength = Math.ceil(number.toString(2).length / 8);
+  const raw = [];
+  let rest = number;
+  for (let index = 0; index < byteLength; index++) {
+    raw.push(Number(rest & 0xffn));
+    rest >>= 8n;
+  }
+  const highByte = raw[byteLength - 1];
+  if (highByte < 2 << (8 - byteLength - 1)) {
+    let marker = highByte;
+    for (let index = 0; index < byteLength - 1; index++) marker |= 0x80 >> index;
+    sevenPushByte(buffer, marker);
+    sevenPushBytes(buffer, raw.slice(0, byteLength - 1));
+    return;
+  }
+  let mask = 0x80;
+  for (let index = 0; index < byteLength; index++) mask |= 0x80 >> index;
+  sevenPushByte(buffer, mask);
+  sevenPushBytes(buffer, raw);
+}
+
+function sevenPushBooleanBits(buffer, flags, allDefinedByte) {
+  if (allDefinedByte && flags.every(Boolean)) {
+    sevenPushByte(buffer, 1);
+    return;
+  }
+  if (allDefinedByte) sevenPushByte(buffer, 0);
+  const packed = new Uint8Array(Math.ceil(flags.length / 8) || 0);
+  for (let index = 0; index < flags.length; index++) {
+    if (flags[index]) packed[index >> 3] |= 1 << (7 - (index & 7));
+  }
+  sevenPushBytes(buffer, packed);
+}
+
+function sevenPushUtf16Name(buffer, name) {
+  const units = [];
+  for (let index = 0; index < name.length; index++) {
+    const code = name.charCodeAt(index);
+    units.push(code & 0xff, (code >> 8) & 0xff);
+  }
+  sevenPushBytes(buffer, units);
+  sevenPushByte(buffer, 0);
+  sevenPushByte(buffer, 0);
+}
+
+function sevenFileTime(unixMilliseconds) {
+  return BigInt(unixMilliseconds) * 10000n + 116444736000000000n;
+}
+
+async function sevenDeflateRaw(bytes) {
+  const stream = new CompressionStream("deflate-raw");
+  const writer = stream.writable.getWriter();
+  const reader = stream.readable.getReader();
+  const chunks = [];
+  const reading = (async () => {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      chunks.push(next.value);
+    }
+  })();
+  const pieceSize = 1024 * 1024;
+  for (let offset = 0; offset < bytes.length; offset += pieceSize) {
+    await writer.write(bytes.subarray(offset, Math.min(bytes.length, offset + pieceSize)));
+  }
+  await writer.close();
+  await reading;
+  let total = 0;
+  for (const chunk of chunks) total += chunk.byteLength;
+  const packed = new Uint8Array(total);
+  let cursor = 0;
+  for (const chunk of chunks) {
+    packed.set(chunk, cursor);
+    cursor += chunk.byteLength;
+  }
+  return packed;
+}
+
+async function exporterBuild7z(files) {
+  const encoder = new TextEncoder();
+  const named = new Set((files || []).map((file) => file.name));
+  const withFolders = [];
+  (files || []).forEach((file) => {
+    const parts = String(file.name || "").split("/");
+    let directory = "";
+    for (let index = 0; index < parts.length - 1; index++) {
+      directory += parts[index] + "/";
+      if (named.has(directory)) continue;
+      named.add(directory);
+      withFolders.push({ name: directory, text: "" });
+    }
+  });
+  const entries = withFolders.concat(files || []).map((file) => {
+    const dataBytes = file.bytes instanceof Uint8Array ? file.bytes : encoder.encode(file.text || "");
+    const isDirectory = String(file.name || "").endsWith("/");
+    return {
+      name: isDirectory ? String(file.name).replace(/\/+$/, "") : String(file.name || "file"),
+      dataBytes: dataBytes,
+      isDirectory: isDirectory,
+      modified: typeof file.modified === "number" && file.modified > 0 ? file.modified : Date.now(),
+    };
+  });
+  const packedFiles = entries.filter((entry) => !entry.isDirectory && entry.dataBytes.byteLength > 0);
+  let uncompressed = new Uint8Array(0);
+  if (packedFiles.length) {
+    let total = 0;
+    for (const entry of packedFiles) total += entry.dataBytes.byteLength;
+    uncompressed = new Uint8Array(total);
+    let cursor = 0;
+    for (const entry of packedFiles) {
+      uncompressed.set(entry.dataBytes, cursor);
+      cursor += entry.dataBytes.byteLength;
+    }
+  }
+  const packed = packedFiles.length ? await sevenDeflateRaw(uncompressed) : new Uint8Array(0);
+  const header = [];
+  sevenPushByte(header, 0x01);
+  if (packedFiles.length) {
+    sevenPushByte(header, 0x04);
+    sevenPushByte(header, 0x06);
+    sevenPushUint64(header, 0);
+    sevenPushUint64(header, 1);
+    sevenPushByte(header, 0x09);
+    sevenPushUint64(header, packed.byteLength);
+    sevenPushByte(header, 0x00);
+    sevenPushByte(header, 0x07);
+    sevenPushByte(header, 0x0b);
+    sevenPushUint64(header, 1);
+    sevenPushByte(header, 0x00);
+    sevenPushUint64(header, 1);
+    sevenPushByte(header, 0x03);
+    sevenPushBytes(header, [0x04, 0x01, 0x08]);
+    sevenPushByte(header, 0x0c);
+    sevenPushUint64(header, uncompressed.byteLength);
+    sevenPushByte(header, 0x00);
+    sevenPushByte(header, 0x08);
+    if (packedFiles.length > 1) {
+      sevenPushByte(header, 0x0d);
+      sevenPushUint64(header, packedFiles.length);
+      sevenPushByte(header, 0x09);
+      for (let index = 0; index < packedFiles.length - 1; index++) {
+        sevenPushUint64(header, packedFiles[index].dataBytes.byteLength);
+      }
+    }
+    sevenPushByte(header, 0x0a);
+    sevenPushBooleanBits(header, packedFiles.map(() => true), true);
+    for (const entry of packedFiles) sevenPushUint32(header, sevenCrc32(entry.dataBytes));
+    sevenPushByte(header, 0x00);
+    sevenPushByte(header, 0x00);
+  }
+  sevenPushByte(header, 0x05);
+  sevenPushUint64(header, entries.length);
+  const emptyStream = entries.map((entry) => entry.isDirectory || entry.dataBytes.byteLength === 0);
+  if (emptyStream.some(Boolean)) {
+    sevenPushByte(header, 0x0e);
+    sevenPushUint64(header, Math.ceil(entries.length / 8));
+    sevenPushBooleanBits(header, emptyStream, false);
+    // Directories are empty streams that are not empty files. The empty-file
+    // vector only covers the empty streams, in the same order.
+    const emptyFileFlags = [];
+    for (const entry of entries) {
+      if (!(entry.isDirectory || entry.dataBytes.byteLength === 0)) continue;
+      emptyFileFlags.push(!entry.isDirectory && entry.dataBytes.byteLength === 0);
+    }
+    if (emptyFileFlags.some(Boolean)) {
+      sevenPushByte(header, 0x0f);
+      sevenPushUint64(header, Math.ceil(emptyFileFlags.length / 8));
+      sevenPushBooleanBits(header, emptyFileFlags, false);
+    }
+  }
+  let nameSize = 1;
+  for (const entry of entries) nameSize += entry.name.length * 2 + 2;
+  sevenPushByte(header, 0x11);
+  sevenPushUint64(header, nameSize);
+  sevenPushByte(header, 0x00);
+  for (const entry of entries) sevenPushUtf16Name(header, entry.name);
+  sevenPushByte(header, 0x14);
+  sevenPushUint64(header, entries.length * 8 + 2);
+  sevenPushBooleanBits(header, entries.map(() => true), true);
+  sevenPushByte(header, 0x00);
+  for (const entry of entries) sevenPushRealUint64(header, sevenFileTime(entry.modified));
+  sevenPushByte(header, 0x15);
+  sevenPushUint64(header, entries.length * 4 + 2);
+  sevenPushBooleanBits(header, entries.map(() => true), true);
+  sevenPushByte(header, 0x00);
+  for (const entry of entries) sevenPushUint32(header, entry.isDirectory ? 0x10 : 0x20);
+  sevenPushByte(header, 0x00);
+  sevenPushByte(header, 0x00);
+  const headerBytes = Uint8Array.from(header);
+  const startBody = [];
+  sevenPushRealUint64(startBody, packed.byteLength);
+  sevenPushRealUint64(startBody, headerBytes.byteLength);
+  sevenPushUint32(startBody, sevenCrc32(headerBytes));
+  const signature = [];
+  sevenPushBytes(signature, [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]);
+  sevenPushByte(signature, 0x00);
+  sevenPushByte(signature, 0x04);
+  sevenPushUint32(signature, sevenCrc32(Uint8Array.from(startBody)));
+  sevenPushBytes(signature, startBody);
+  const archive = new Uint8Array(signature.length + packed.byteLength + headerBytes.byteLength);
+  archive.set(Uint8Array.from(signature), 0);
+  archive.set(packed, signature.length);
+  archive.set(headerBytes, signature.length + packed.byteLength);
+  return archive;
+}
+
+function sevenReadUint64(bytes, offset) {
+  const first = bytes[offset];
+  if (first < 0x80) return { value: first, offset: offset + 1 };
+  if (first === 0xff) {
+    const wide = sevenReadRealUint64(bytes, offset + 1);
+    return { value: Number(wide.value), offset: wide.offset };
+  }
+  let extra = 0;
+  let mask = 0x80;
+  while (extra < 8 && (first & mask) !== 0) {
+    extra += 1;
+    mask >>= 1;
+  }
+  const count = first === 0xfe ? 7 : extra;
+  let value = 0n;
+  for (let index = 0; index < count; index++) {
+    value += BigInt(bytes[offset + 1 + index]) << BigInt(8 * index);
+  }
+  if (first < 0xfe) {
+    const high = BigInt(first & (mask - 1));
+    value += high << BigInt(8 * count);
+  }
+  return { value: Number(value), offset: offset + 1 + count };
+}
+
+function sevenReadRealUint64(bytes, offset) {
+  let value = 0n;
+  for (let index = 0; index < 8; index++) value += BigInt(bytes[offset + index]) << BigInt(8 * index);
+  return { value: value, offset: offset + 8 };
+}
+
+function sevenReadBoolean(bytes, offset, count, checkAll) {
+  let cursor = offset;
+  if (checkAll) {
+    if (bytes[cursor] !== 0) return { flags: Array(count).fill(true), offset: cursor + 1 };
+    cursor += 1;
+  }
+  const flags = [];
+  let bits = 0;
+  let mask = 0;
+  for (let index = 0; index < count; index++) {
+    if (mask === 0) {
+      bits = bytes[cursor];
+      cursor += 1;
+      mask = 0x80;
+    }
+    flags.push((bits & mask) !== 0);
+    mask >>= 1;
+  }
+  return { flags: flags, offset: cursor };
+}
+
+function sevenReadUtf16(bytes, offset) {
+  let cursor = offset;
+  let text = "";
+  while (cursor + 1 < bytes.length) {
+    const unit = bytes[cursor] | (bytes[cursor + 1] << 8);
+    cursor += 2;
+    if (unit === 0) break;
+    text += String.fromCharCode(unit);
+  }
+  return { text: text, offset: cursor };
+}
+
+async function sevenInflateRaw(bytes) {
+  const stream = new DecompressionStream("deflate-raw");
+  const writer = stream.writable.getWriter();
+  const reader = stream.readable.getReader();
+  const chunks = [];
+  const reading = (async () => {
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      chunks.push(next.value);
+    }
+  })();
+  await writer.write(bytes);
+  await writer.close();
+  await reading;
+  let total = 0;
+  for (const chunk of chunks) total += chunk.byteLength;
+  const plain = new Uint8Array(total);
+  let cursor = 0;
+  for (const chunk of chunks) {
+    plain.set(chunk, cursor);
+    cursor += chunk.byteLength;
+  }
+  return plain;
+}
+
+async function exporterRead7z(bytes) {
+  if (!bytes || bytes[0] !== 0x37 || bytes[1] !== 0x7a) throw new Error("not a 7z archive");
+  const headerOffsetField = sevenReadRealUint64(bytes, 12);
+  const headerSizeField = sevenReadRealUint64(bytes, headerOffsetField.offset);
+  const headerOffset = 32 + Number(headerOffsetField.value);
+  const headerSize = Number(headerSizeField.value);
+  const header = bytes.subarray(headerOffset, headerOffset + headerSize);
+  let at = 0;
+  if (header[at] !== 0x01) throw new Error("unsupported 7z header");
+  at += 1;
+  let packSize = 0;
+  let unpackSize = 0;
+  let substreamSizes = [];
+  if (header[at] === 0x04) {
+    at += 1;
+    if (header[at] !== 0x06) throw new Error("packed stream is missing");
+    at += 1;
+    at = sevenReadUint64(header, at).offset;
+    at = sevenReadUint64(header, at).offset;
+    if (header[at] !== 0x09) throw new Error("pack size is missing");
+    at += 1;
+    const packedField = sevenReadUint64(header, at);
+    at = packedField.offset;
+    packSize = packedField.value;
+    if (header[at] !== 0x00) throw new Error("pack info did not end");
+    at += 1;
+    if (header[at] !== 0x07 || header[at + 1] !== 0x0b) throw new Error("folder info is missing");
+    at += 2;
+    at = sevenReadUint64(header, at).offset;
+    at += 1;
+    at = sevenReadUint64(header, at).offset;
+    const flag = header[at];
+    at += 1;
+    const method = Array.from(header.subarray(at, at + (flag & 0x0f)));
+    at += flag & 0x0f;
+    if (method.join(",") !== "4,1,8") throw new Error("only deflate 7z archives from this exporter can be read back");
+    if (header[at] !== 0x0c) throw new Error("unpack size is missing");
+    at += 1;
+    const unpackedField = sevenReadUint64(header, at);
+    at = unpackedField.offset;
+    unpackSize = unpackedField.value;
+    if (header[at] !== 0x00) throw new Error("unpack info did not end");
+    at += 1;
+    if (header[at] !== 0x08) throw new Error("substream info is missing");
+    at += 1;
+    let streamCount = 1;
+    if (header[at] === 0x0d) {
+      at += 1;
+      const countField = sevenReadUint64(header, at);
+      at = countField.offset;
+      streamCount = countField.value;
+    }
+    if (header[at] === 0x09) {
+      at += 1;
+      let known = 0;
+      for (let index = 0; index < streamCount - 1; index++) {
+        const sizeField = sevenReadUint64(header, at);
+        at = sizeField.offset;
+        substreamSizes.push(sizeField.value);
+        known += sizeField.value;
+      }
+      substreamSizes.push(unpackSize - known);
+    } else {
+      substreamSizes.push(unpackSize);
+    }
+    if (header[at] === 0x0a) {
+      at += 1;
+      const defined = sevenReadBoolean(header, at, streamCount, true);
+      at = defined.offset + streamCount * 4;
+    }
+    if (header[at] !== 0x00 || header[at + 1] !== 0x00) throw new Error("streams info did not end");
+    at += 2;
+  }
+  if (header[at] !== 0x05) throw new Error("file list is missing");
+  at += 1;
+  const fileCountField = sevenReadUint64(header, at);
+  at = fileCountField.offset;
+  const fileCount = fileCountField.value;
+  let emptyStream = Array(fileCount).fill(false);
+  if (header[at] === 0x0e) {
+    at += 1;
+    at = sevenReadUint64(header, at).offset;
+    const flags = sevenReadBoolean(header, at, fileCount, false);
+    at = flags.offset;
+    emptyStream = flags.flags;
+    if (header[at] === 0x0f) {
+      at += 1;
+      at = sevenReadUint64(header, at).offset;
+      const emptyCount = emptyStream.filter(Boolean).length;
+      at = sevenReadBoolean(header, at, emptyCount, false).offset;
+    }
+  }
+  if (header[at] !== 0x11) throw new Error("names are missing");
+  at += 1;
+  at = sevenReadUint64(header, at).offset;
+  at += 1;
+  const names = [];
+  for (let index = 0; index < fileCount; index++) {
+    const name = sevenReadUtf16(header, at);
+    at = name.offset;
+    names.push(name.text);
+  }
+  const plain = packSize ? await sevenInflateRaw(bytes.subarray(32, 32 + packSize)) : new Uint8Array(0);
+  if (plain.byteLength !== unpackSize) throw new Error("inflated size does not match the archive");
+  const entries = [];
+  let dataCursor = 0;
+  let streamIndex = 0;
+  for (let index = 0; index < names.length; index++) {
+    if (emptyStream[index]) {
+      entries.push({ name: names[index], bytes: new Uint8Array(0) });
+      continue;
+    }
+    const size = substreamSizes[streamIndex];
+    streamIndex += 1;
+    entries.push({ name: names[index], bytes: plain.subarray(dataCursor, dataCursor + size) });
+    dataCursor += size;
+  }
+  return entries;
+}
+
 
   const ChatExporter = {
     _currentChatData: null, // Store the last extracted chat data
@@ -3748,13 +4228,26 @@
       setTimeout(() => URL.revokeObjectURL(url), 2000);
     },
 
-    zipInWorker(files) {
+    sevenInWorker(files) {
       return new Promise((resolve, reject) => {
         let worker;
         try {
-          const source = "self.onmessage=function(event){var build="
-            + exporterBuildZip.toString()
-            + ";self.postMessage(build(event.data));};";
+          const helpers = [
+            sevenCrc32,
+            sevenPushByte,
+            sevenPushBytes,
+            sevenPushUint32,
+            sevenPushRealUint64,
+            sevenPushUint64,
+            sevenPushBooleanBits,
+            sevenPushUtf16Name,
+            sevenFileTime,
+            sevenDeflateRaw,
+            exporterBuild7z,
+          ].map((fn) => fn.toString()).join("\n");
+          const source = "self.onmessage=async function(event){\n"
+            + helpers
+            + "\nvar bytes=await exporterBuild7z(event.data);self.postMessage(bytes);};";
           const blob = new Blob([source], { type: "text/javascript" });
           worker = new Worker(URL.createObjectURL(blob));
         } catch (error) {
@@ -3763,8 +4256,8 @@
         }
         const timer = setTimeout(() => {
           worker.terminate();
-          reject(new Error("zip-worker-timeout"));
-        }, 8000);
+          reject(new Error("7z-worker-timeout"));
+        }, 180000);
         worker.onmessage = (event) => {
           clearTimeout(timer);
           worker.terminate();
@@ -3773,7 +4266,7 @@
         worker.onerror = (event) => {
           clearTimeout(timer);
           worker.terminate();
-          reject(new Error((event && event.message) || "zip-worker-error"));
+          reject(new Error((event && event.message) || "7z-worker-error"));
         };
         try {
           worker.postMessage(files);
@@ -3788,8 +4281,8 @@
     async saveDebugLadder(files, stamp, raw) {
       const base = (raw ? "chat-debug-raw-" : "chat-debug-") + stamp;
       try {
-        const zipBytes = await this.zipInWorker(files);
-        this.triggerDebugDownload(zipBytes, base + ".zip", "application/zip");
+        const archiveBytes = await this.sevenInWorker(files);
+        this.triggerDebugDownload(archiveBytes, base + ".7z", "application/x-7z-compressed");
         return "full";
       } catch (error) {
         this._lastError = String(error);
@@ -3797,9 +4290,9 @@
       try {
         const withoutBodies = files.filter((file) => file.name !== "bodies.json");
         this.triggerDebugDownload(
-          exporterBuildZip(withoutBodies),
-          base + ".zip",
-          "application/zip"
+          await exporterBuild7z(withoutBodies),
+          base + ".7z",
+          "application/x-7z-compressed"
         );
         return "no-bodies";
       } catch (error) {
@@ -3950,7 +4443,7 @@
         await this.saveDebugLadder(files, stamp, keepRaw);
       } catch (error) {
         this._lastError = String(error);
-        alert("Debug zip failed: " + error);
+        alert("Debug 7z failed: " + error);
       } finally {
         if (button) {
           button.disabled = false;
@@ -4060,7 +4553,7 @@
     _grokRefreshTimer: null,
 
     grokLocationKey() {
-      return `${location.pathname}${location.search}`;
+      return location.pathname || "";
     },
 
     parseGrokTarget() {
@@ -4697,12 +5190,15 @@
      */
     grokBubbleCut(apiText, domText) {
       const removeCodeBlockChrome = (value) => {
-        const withoutLanguageLine = String(value || "").replace(
-          /(?:^|\n)[ \t]*[A-Za-z0-9_+#.-]{1,32}[ \t]*(?=\n[ \t]*(?:Copy|Copied|Wrap|Collapse|Run|Show more|Show less)[ \t]*(?:\n|$))/gi,
+        const withoutCitation = String(value || "")
+          .replace(/^[ \t]*\d+:\d+:\S+[ \t]*$/gm, "")
+          .replace(/^[ \t]*Copy code[ \t]*$/gim, "");
+        const withoutLanguageLine = withoutCitation.replace(
+          /(?:^|\n)[ \t]*[A-Za-z0-9_+#.-]{1,32}[ \t]*(?=\n[ \t]*(?:Copy|Copied|Wrap|Collapse|Run|Show more|Show less|Copy code)[ \t]*(?:\n|$))/gi,
           ""
         );
         return withoutLanguageLine.replace(
-          /^[ \t]*(?:Copy|Copied|Wrap|Collapse|Run|Show more|Show less)[ \t]*$/gim,
+          /^[ \t]*(?:Copy|Copied|Wrap|Collapse|Run|Show more|Show less|Copy code)[ \t]*$/gim,
           ""
         );
       };
@@ -4726,7 +5222,7 @@
 
       let headIndex = -1;
       let bubbleStart = 0;
-      const chromeLimit = Math.min(100, Math.max(0, bubbleFold.length - 8));
+      const chromeLimit = Math.min(480, Math.max(0, bubbleFold.length - 8));
       for (let probeFrom = 0; probeFrom <= chromeLimit; ) {
         const headLength = Math.min(48, bubbleFold.length - probeFrom);
         if (headLength < 8) break;
@@ -4937,8 +5433,20 @@
         const prev = this._grokKeptBubbles.get(msg.responseId);
         const domLen = domText.length;
         if (prev && prev.domLen && domLen < prev.domLen - 40) continue;
-        const cut = this.grokBubbleCut(raw, domText);
-        if (typeof cut !== "number") continue;
+        let cut = this.grokBubbleCut(raw, domText);
+        if (typeof cut !== "number") {
+          const cleanedBody = typeof msg.contentMarkdown === "string" ? msg.contentMarkdown : "";
+          if (cleanedBody && cleanedBody !== raw && this.grokBubbleCut(cleanedBody, domText) === 0) {
+            msg._bubbleSeen = true;
+            this._grokKeptBubbles.set(msg.responseId, {
+              raw: raw,
+              seen: true,
+              cut: 0,
+              domLen: domLen,
+            });
+          }
+          continue;
+        }
         if (
           prev &&
           prev.cut === 0 &&
@@ -5055,49 +5563,18 @@
     watchGrokMatches() {
       if (this._grokMatchWatch || CURRENT_PLATFORM !== GROK) return;
       this._grokMatchWatch = true;
-      let lastTop = null;
-      let lastAt = 0;
-      let fastUntil = 0;
-      const topOf = () => {
-        const root = this.findGrokScroller();
-        if (root && root.scrollHeight > root.clientHeight + 40) return root.scrollTop;
-        return window.scrollY || 0;
-      };
-      const markSpeed = () => {
-        const now = performance.now();
-        const top = topOf();
-        if (lastTop !== null) {
-          const dy = Math.abs(top - lastTop);
-          const dt = now - lastAt;
-          // One jump bigger than a screen. A steady pass still matches as it goes.
-          if (dy > 1200 && dt < 250) fastUntil = now + 200;
-        }
-        lastTop = top;
-        lastAt = now;
-      };
       const matchNow = () => {
         const chat = this._grokFullChat;
         if (!chat || this._grokFullChatKey !== this.grokLocationKey()) return;
         this.keepVisibleGrokMatches(chat);
       };
-      const settle = () => {
-        if (performance.now() < fastUntil) {
-          this._grokSettleTimer = setTimeout(settle, 80);
-          return;
-        }
-        matchNow();
-      };
-      const kick = (event) => {
-        if (event && event.type === "scroll") markSpeed();
-        if (performance.now() < fastUntil) {
-          clearTimeout(this._grokSettleTimer);
-          this._grokSettleTimer = setTimeout(settle, 220);
-          return;
-        }
+      const kick = () => {
         matchNow();
       };
       // Capture in the scroll event itself. A debounced read misses bubbles
-      // the virtualizer unmounts as soon as you scroll past them.
+      // the virtualizer unmounts as soon as you scroll past them. A fast
+      // drag used to skip that read. The shorter-look guard still refuses
+      // a torn fragment once a longer look is stored.
       window.addEventListener("scroll", kick, { passive: true, capture: true });
       window.addEventListener(
         "scroll",
@@ -5171,26 +5648,52 @@
 
     async fetchGrokPrivateChat(conversationId) {
       const encoded = encodeURIComponent(conversationId);
-      const listed = await this.grokRequestJson(
-        `/rest/app-chat/conversations/${encoded}/responses`
-      );
-      const listedResponses = (listed && listed.responses) || [];
-      if (listedResponses.length) {
-        const detail = await this.grokRequestJson(
-          `/rest/app-chat/conversations_v2/${encoded}`
-        );
-        const conversation = (detail && (detail.conversation || detail)) || {};
-        const title =
-          (conversation && (conversation.title || conversation.name)) || "";
-        return this.buildGrokChatFromResponses(title, listedResponses);
-      }
-
       const detail = await this.grokRequestJson(
         `/rest/app-chat/conversations_v2/${encoded}`
       );
       const conversation = (detail && (detail.conversation || detail)) || {};
       const title =
         (conversation && (conversation.title || conversation.name)) || "";
+      const byId = new Map();
+      const remember = (resp) => {
+        if (!resp || !resp.responseId) return;
+        const previous = byId.get(resp.responseId);
+        if (!previous) {
+          byId.set(resp.responseId, resp);
+          return;
+        }
+        if (!previous.parentResponseId && resp.parentResponseId) {
+          previous.parentResponseId = resp.parentResponseId;
+        }
+        if (!previous.message && resp.message) byId.set(resp.responseId, resp);
+      };
+
+      // A single page of /responses is the window on screen, not the thread.
+      let pageToken = "";
+      const seenTokens = new Set();
+      let listTruncated = false;
+      for (let page = 0; page < 40; page++) {
+        const url =
+          `/rest/app-chat/conversations/${encoded}/responses` +
+          (pageToken ? `?pageToken=${encodeURIComponent(pageToken)}` : "");
+        const listed = await this.grokRequestJson(url);
+        if (!listed) {
+          if (page === 0) break;
+          listTruncated = true;
+          break;
+        }
+        const batch = listed.responses || [];
+        for (const resp of batch) remember(resp);
+        const next = listed.nextPageToken || listed.next_page_token || "";
+        if (!next || next === pageToken || seenTokens.has(next)) break;
+        if (page === 39) {
+          listTruncated = true;
+          break;
+        }
+        seenTokens.add(pageToken);
+        pageToken = next;
+      }
+
       const nodesPayload = await this.grokRequestJson(
         `/rest/app-chat/conversations/${encoded}/response-node`
       );
@@ -5199,36 +5702,63 @@
         [];
       const responseIds = [];
       const seenIds = new Set();
+      const parentById = new Map();
       for (const node of nodes) {
         const responseId = node && (node.responseId || node.id);
         if (!responseId || seenIds.has(responseId)) continue;
         seenIds.add(responseId);
         responseIds.push(responseId);
+        const parentId = node && (node.parentResponseId || node.parentId || "");
+        if (parentId) parentById.set(responseId, parentId);
       }
-      if (!responseIds.length) return null;
+      byId.forEach((resp, responseId) => {
+        if (!resp.parentResponseId && parentById.has(responseId)) {
+          resp.parentResponseId = parentById.get(responseId);
+        }
+      });
 
-      const byId = new Map();
-      for (let i = 0; i < responseIds.length; i += 40) {
-        const batch = responseIds.slice(i, i + 40);
+      const missing = responseIds.filter((responseId) => !byId.has(responseId));
+      let loadTruncated = false;
+      for (let index = 0; index < missing.length; index += 40) {
+        const batch = missing.slice(index, index + 40);
         const payload = await this.grokRequestJson(
           `/rest/app-chat/conversations/${encoded}/load-responses`,
           { method: "POST", body: { responseIds: batch } }
         );
         if (!payload) {
-          const partial = this.buildGrokChatFromResponses(title, [...byId.values()]);
-          if (partial) partial._incomplete = true;
-          return partial;
+          loadTruncated = true;
+          break;
         }
         for (const resp of payload.responses ||
           payload.responseList ||
           payload.messages ||
           []) {
-          if (resp && resp.responseId) byId.set(resp.responseId, resp);
+          remember(resp);
         }
       }
-      const ordered = responseIds.map((id) => byId.get(id)).filter(Boolean);
+
+      const ordered = [];
+      const emitted = new Set();
+      const idOrder = responseIds.length ? responseIds : [...byId.keys()];
+      for (const responseId of idOrder) {
+        const resp = byId.get(responseId);
+        if (!resp || emitted.has(responseId)) continue;
+        emitted.add(responseId);
+        ordered.push(resp);
+      }
+      byId.forEach((resp, responseId) => {
+        if (emitted.has(responseId)) return;
+        emitted.add(responseId);
+        ordered.push(resp);
+      });
+      if (!ordered.length) return null;
       const built = this.buildGrokChatFromResponses(title, ordered);
-      if (built && ordered.length < responseIds.length) built._incomplete = true;
+      if (
+        built &&
+        (listTruncated || loadTruncated || (responseIds.length && ordered.length < responseIds.length))
+      ) {
+        built._incomplete = true;
+      }
       return built;
     },
 
@@ -6314,6 +6844,16 @@
         return "files/" + candidate;
       };
       const describeUpload = (wanted) => {
+        if (uploadExcludedWantKeys.has(wantKey(wanted))) {
+          return {
+            name: wanted.name,
+            mediaType: wanted.mediaType || "",
+            bytes: wanted.size || 0,
+            kind: "binary",
+            stored: false,
+            reason: "excluded",
+          };
+        }
         const heldRecord = claimHeld(wanted);
         const rawBytes = heldRecord && heldRecord.bytes;
         const mediaType = (heldRecord && heldRecord.mediaType) || wanted.mediaType || "";
@@ -6470,7 +7010,7 @@
       }) + "\n";
       const base = markdown.fileName.replace(/\.md$/i, "");
       return {
-        zipName: base + ".zip",
+        zipName: base + ".7z",
         files: [
           { name: markdown.fileName, text: markdown.output },
           { name: markdownWithThoughts.fileName, text: markdownWithThoughts.output },
@@ -7339,7 +7879,7 @@
         if (!loaded || !loaded.messages || !loaded.messages.length) {
           settle("The thread did not load", false);
           alert(
-            "Kimi did not return this chat. Use Debug to save a zip of this page and the network calls, then send that zip back."
+            "Kimi did not return this chat. Use Debug to save a 7z of this page and the network calls, then send that 7z back."
           );
           return;
         }
@@ -7566,6 +8106,17 @@
         Utils.downloadFile(withThoughts.fileName, withThoughts.output, "text/markdown;charset=utf-8");
         settle("Saved " + plain.fileName + " and " + withThoughts.fileName, true);
         return;
+      } else if (format === "markdown-plain") {
+        UIManager.setExportStatus("Writing the markdown", 0.7);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const plain = ChatExporter.formatToMarkdown(
+          chatDataForExport,
+          turndownServiceInstance,
+          false
+        );
+        Utils.downloadFile(plain.fileName, plain.output, "text/markdown;charset=utf-8");
+        settle("Saved " + plain.fileName, true);
+        return;
       } else if (format === "json") {
         UIManager.setExportStatus("Writing the JSON", 0.7);
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -7582,11 +8133,11 @@
           settle("Stopped", false);
           return;
         }
-        UIManager.setExportStatus("Packing the zip · " + train.files.length + " files", 0.92);
+        UIManager.setExportStatus("Packing the 7z · " + train.files.length + " files", 0.92);
         await new Promise((resolve) => setTimeout(resolve, 0));
-        fileOutput = exporterBuildZip(train.files);
+        fileOutput = await exporterBuild7z(train.files);
         fileName = train.zipName;
-        mimeType = "application/zip";
+        mimeType = "application/x-7z-compressed";
       } else {
         settle("Unknown export", false);
         alert("Invalid export format selected.");
@@ -7978,12 +8529,14 @@
       ChatExporter._priorExports = ChatExporter._priorExports || [];
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
-        const zipped = /\.zip$/i.test(file.name);
-        const entries = zipped ? UIManager.readStoredZip(bytes) : [];
-        const text = zipped
-          ? await UIManager.datasetTextFromZip(bytes)
-          : new TextDecoder().decode(bytes);
-        if (!text) throw new Error("no dataset.json in that zip");
+        const is7z = /\.7z$/i.test(file.name) || (bytes[0] === 0x37 && bytes[1] === 0x7a);
+        const zipped = !is7z && /\.zip$/i.test(file.name);
+        const entries = is7z ? await exporterRead7z(bytes) : (zipped ? UIManager.readStoredZip(bytes) : []);
+        const datasetEntry = entries.find((entry) => String(entry.name || "").endsWith(".dataset.json"));
+        const text = datasetEntry
+          ? new TextDecoder().decode(datasetEntry.bytes)
+          : (zipped || is7z ? "" : new TextDecoder().decode(bytes));
+        if (!text) throw new Error(is7z ? "no dataset.json in that 7z" : "no dataset.json in that zip");
         const data = JSON.parse(text);
         if (!data || !Array.isArray(data.messages)) throw new Error("not a dataset");
         ChatExporter._priorExports.push({
@@ -7991,7 +8544,7 @@
           messages: data.messages,
           url: (data.source && data.source.url) || "",
           exportedAt: (data.source && data.source.exportedAt) || "",
-          fileRecords: zipped ? UIManager.priorFileRecords(data, entries) : [],
+          fileRecords: zipped || is7z ? UIManager.priorFileRecords(data, entries) : [],
           status: "",
         });
       } catch (error) {
@@ -8018,12 +8571,12 @@
       const button = document.createElement("button");
       button.type = "button";
       button.textContent = "Add prior exports";
-      button.title = "An older dataset.json or training zip of this same chat. Questions are the match, not the answers.";
+      button.title = "An older dataset.json, training zip, or training 7z of this same chat. Questions are the match, not the answers.";
       button.style.cssText = "width:100%;border:none;background:#5b3f87;color:#fff;border-radius:4px;font:11px sans-serif;font-weight:700;padding:4px 8px;cursor:pointer;";
       const input = document.createElement("input");
       input.type = "file";
       input.multiple = true;
-      input.accept = ".json,.zip,application/json,application/zip";
+      input.accept = ".json,.zip,.7z,application/json,application/zip,application/x-7z-compressed";
       input.hidden = true;
       button.onclick = () => input.click();
       input.onchange = () => {
@@ -8176,7 +8729,7 @@
       const markdownButton = document.createElement("button");
       markdownButton.id = "export-markdown-btn";
       markdownButton.textContent = "Export";
-      markdownButton.title = "Save a zip with the markdown record and the training files.";
+      markdownButton.title = "Save a 7z with the markdown record and the training files.";
       Utils.applyStyles(markdownButton, {
         ...BUTTON_BASE_PROPS,
         borderRadius: "6px 0 0 6px",
@@ -8210,7 +8763,7 @@
         borderRadius: "6px",
         boxShadow: "0 2px 8px rgba(0,0,0,0.2)",
         zIndex: "10000",
-        minWidth: "140px",
+        minWidth: "240px",
       });
 
       const markdownOnlyButton = document.createElement("button");
@@ -8234,6 +8787,28 @@
         ChatExporter.initiateExport("markdown");
       };
       exportMenu.appendChild(markdownOnlyButton);
+
+      const markdownPlainButton = document.createElement("button");
+      markdownPlainButton.id = "export-markdown-plain-btn";
+      markdownPlainButton.type = "button";
+      markdownPlainButton.textContent = "Export MD (without thoughts)";
+      markdownPlainButton.title = "One markdown file. The thought trace is left out.";
+      Utils.applyStyles(markdownPlainButton, {
+        ...BUTTON_BASE_PROPS,
+        width: "100%",
+        borderRadius: "6px",
+        backgroundColor: "#ffffff",
+        color: "#222222",
+        justifyContent: "flex-start",
+        padding: "0 12px",
+      });
+      markdownPlainButton.onclick = (event) => {
+        event.stopPropagation();
+        exportMenu.hidden = true;
+        exportMenuButton.setAttribute("aria-expanded", "false");
+        ChatExporter.initiateExport("markdown-plain");
+      };
+      exportMenu.appendChild(markdownPlainButton);
 
       exportMenuButton.onclick = (event) => {
         event.stopPropagation();
@@ -8315,7 +8890,7 @@
       const debugButton = document.createElement("button");
       debugButton.id = "export-debug-btn";
       debugButton.textContent = "Debug";
-      debugButton.title = "Save a zip of this page, the console, storage, and capped response bodies. Tokens are masked. Streams are not read.";
+      debugButton.title = "Save a 7z of this page, the console, storage, and capped response bodies. Tokens are masked. Streams are not read.";
       Utils.applyStyles(debugButton, {
         ...BUTTON_BASE_PROPS,
         borderRadius: "6px 0 0 6px",
@@ -8355,7 +8930,7 @@
       rawDebugButton.id = "export-debug-raw-btn";
       rawDebugButton.type = "button";
       rawDebugButton.textContent = "Raw debug";
-      rawDebugButton.title = "Same zip, with cookies and tokens left as they are.";
+      rawDebugButton.title = "Same 7z, with cookies and tokens left as they are.";
       Utils.applyStyles(rawDebugButton, {
         ...BUTTON_BASE_PROPS,
         width: "100%",
@@ -9540,7 +10115,11 @@
   // --- Script Initialization ---
   const onBraveSearch =
     HOSTNAME === "search.brave.com" || HOSTNAME.endsWith(".search.brave.com");
-  if (onBraveSearch && CURRENT_PLATFORM !== BRAVE) {
+  if (typeof globalThis !== "undefined" && globalThis.__EXPORTER_TEST_HOOK__) {
+    globalThis.__chatExporter = ChatExporter;
+    globalThis.__exporterBuild7z = exporterBuild7z;
+    globalThis.__exporterRead7z = exporterRead7z;
+  } else if (onBraveSearch && CURRENT_PLATFORM !== BRAVE) {
     // Regular Brave results. Stay out of the way until an Ask page loads.
   } else {
     UIManager.init();
