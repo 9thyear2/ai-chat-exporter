@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.60
+// @version      3.3.61
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.60";
+  const EXPORTER_VERSION = "3.3.61";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -5236,6 +5236,12 @@ async function exporterRead7z(bytes) {
           continue;
         }
 
+        const schemeMatch = /^https?:\/\//i.exec(source.slice(sourceIndex));
+        if (schemeMatch) {
+          sourceIndex += schemeMatch[0].length;
+          continue;
+        }
+
         const character = source.charAt(sourceIndex);
         if ("`*_#>|".indexOf(character) !== -1) {
           sourceIndex += 1;
@@ -5366,7 +5372,14 @@ async function exporterRead7z(bytes) {
       const tailIndex = savedFold.lastIndexOf(bubbleTail);
       if (tailIndex < 0 || tailIndex < headIndex) return null;
       const tailEnd = tailIndex + tailLength;
-      if (tailEnd < savedFold.length - 16) return null;
+      if (tailEnd < savedFold.length - 16) {
+        const remainder = savedFold.slice(tailEnd);
+        const stoppedInsideToken = tailEnd > 0 && savedFold.charAt(tailEnd - 1) !== " ";
+        const remainderIsOneToken = remainder.indexOf(" ") === -1;
+        // The page shortens a long link. The hidden part is the rest of that
+        // one token, not another sentence the bubble failed to paint.
+        if (!stoppedInsideToken || !remainderIsOneToken) return null;
+      }
       const savedSpan = tailEnd - headIndex;
       const bubbleSpan = bubbleFold.length - bubbleStart;
       if (savedSpan > bubbleSpan * 1.45 + 120) return null;
