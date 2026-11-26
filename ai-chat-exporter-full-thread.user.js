@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.55
+// @version      3.3.56
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.55";
+  const EXPORTER_VERSION = "3.3.56";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -5553,27 +5553,9 @@ async function exporterRead7z(bytes) {
         badge.style.borderColor = "#c3e6cb";
         return;
       }
-      const missing = (chat && chat.messages ? chat.messages : []).filter(
-        (msg) =>
-          msg &&
-          msg.author === "ai" &&
-          !msg.partial &&
-          !msg._bubbleSeen &&
-          msg._textSource !== "bubble"
-      );
-      const hint = missing
-        .map((msg) => (msg.contentText || msg.contentMarkdown || "").replace(/\s+/g, " ").trim())
-        .filter(Boolean)[0] || "";
-      const short = hint ? hint.slice(0, 42) : "";
-      badge.textContent =
-        "scroll to match " +
-        progress.matched +
-        "/" +
-        progress.total +
-        (short ? " · " + short : "");
-      badge.title = short
-        ? "Still unmatched: " + hint.slice(0, 180)
-        : "Scroll the chat yourself. A reply is kept when its bubble matches. This page will not jump.";
+      badge.textContent = "scroll to match " + progress.matched + "/" + progress.total;
+      badge.title =
+        "Scroll the chat yourself. A reply is kept when its bubble matches. This page will not jump.";
       badge.style.color = "#8a5a00";
       badge.style.backgroundColor = "#fff6e0";
       badge.style.borderColor = "#f0d9a0";
