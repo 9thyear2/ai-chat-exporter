@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.59
+// @version      3.3.60
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.59";
+  const EXPORTER_VERSION = "3.3.60";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -5273,11 +5273,20 @@ async function exporterRead7z(bytes) {
      */
     grokBubbleCut(apiText, domText) {
       const fenceLanguages = new Set();
-      const fencePattern = /```+([A-Za-z0-9_+#.-]{1,32})/g;
+      const unlabeledFenceBodies = [];
+      const fencePattern = /```+[ \t]*([^\n]*)\n/g;
       const savedForFences = String(apiText || "");
       let fenceMatch = fencePattern.exec(savedForFences);
       while (fenceMatch) {
-        fenceLanguages.add(fenceMatch[1].toLowerCase());
+        const fenceInfo = (fenceMatch[1] || "").trim();
+        if (fenceInfo) {
+          const language = fenceInfo.split(/\s+/)[0];
+          if (language.length <= 32) fenceLanguages.add(language.toLowerCase());
+        } else {
+          const bodyStart = fencePattern.lastIndex;
+          const bodyLine = savedForFences.slice(bodyStart).split("\n")[0] || "";
+          if (bodyLine.trim()) unlabeledFenceBodies.push(bodyLine.trim());
+        }
         fenceMatch = fencePattern.exec(savedForFences);
       }
       const removeCodeBlockChrome = (value) => {
@@ -5292,10 +5301,21 @@ async function exporterRead7z(bytes) {
           /^[ \t]*(?:Copy|Copied|Wrap|Collapse|Run|Show more|Show less|Copy code)[ \t]*$/gim,
           ""
         );
-        if (!fenceLanguages.size) return withoutButtons;
-        return withoutButtons.replace(
+        if (!fenceLanguages.size && !unlabeledFenceBodies.length) return withoutButtons;
+        const withoutLanguage = withoutButtons.replace(
           /^[ \t]*([A-Za-z0-9_+#.-]{1,32})[ \t]*$/gm,
           (line, word) => (fenceLanguages.has(word.toLowerCase()) ? "" : line)
+        );
+        if (!unlabeledFenceBodies.length) return withoutLanguage;
+        return withoutLanguage.replace(
+          /^[ \t]*Text[ \t]*\n(?=[ \t]*([^\n]*\S)[ \t]*$)/gim,
+          (line, nextLine) => {
+            const following = String(nextLine || "").trim();
+            for (let index = 0; index < unlabeledFenceBodies.length; index++) {
+              if (unlabeledFenceBodies[index] === following) return "";
+            }
+            return line;
+          }
         );
       };
       const blankLinesTheBubbleOmits = (value) =>
