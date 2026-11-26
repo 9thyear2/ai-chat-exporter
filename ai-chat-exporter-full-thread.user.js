@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.56
+// @version      3.3.58
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.56";
+  const EXPORTER_VERSION = "3.3.58";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -2291,13 +2291,25 @@
 const bigIntegerConstructor = window.BigInt;
 
 function sevenCrc32(bytes) {
+  if (!sevenCrc32.table) {
+    const table = new Uint32Array(256);
+    for (let index = 0; index < 256; index++) {
+      let value = index;
+      for (let bit = 0; bit < 8; bit++) {
+        if (value & 1) {
+          value = (value >>> 1) ^ 0xedb88320;
+        } else {
+          value = value >>> 1;
+        }
+      }
+      table[index] = value >>> 0;
+    }
+    sevenCrc32.table = table;
+  }
+  const table = sevenCrc32.table;
   let crc = 0xffffffff;
   for (let index = 0; index < bytes.length; index++) {
-    crc ^= bytes[index];
-    for (let bit = 0; bit < 8; bit++) {
-      const mask = -(crc & 1);
-      crc = (crc >>> 1) ^ (0xedb88320 & mask);
-    }
+    crc = (crc >>> 8) ^ table[(crc ^ bytes[index]) & 0xff];
   }
   return (crc ^ 0xffffffff) >>> 0;
 }
@@ -2387,6 +2399,7 @@ async function sevenDeflateRaw(bytes) {
   const writer = stream.writable.getWriter();
   const reader = stream.readable.getReader();
   const chunks = [];
+  let readFailed = null;
   const reading = (async () => {
     while (true) {
       const next = await reader.read();
@@ -2394,9 +2407,13 @@ async function sevenDeflateRaw(bytes) {
       chunks.push(next.value);
     }
   })();
-  const pieceSize = 1024 * 1024;
+  reading.catch((error) => {
+    readFailed = error;
+  });
+  const pieceSize = 64 * 1024;
   for (let offset = 0; offset < bytes.length; offset += pieceSize) {
     await writer.write(bytes.subarray(offset, Math.min(bytes.length, offset + pieceSize)));
+    if (readFailed) throw readFailed;
   }
   await writer.close();
   await reading;
@@ -4237,6 +4254,7 @@ async function exporterRead7z(bytes) {
     sevenInWorker(files) {
       return new Promise((resolve, reject) => {
         let worker;
+        let workerUrl = "";
         try {
           const helpers = [
             sevenCrc32,
@@ -4251,59 +4269,89 @@ async function exporterRead7z(bytes) {
             sevenDeflateRaw,
             exporterBuild7z,
           ].map((fn) => fn.toString()).join("\n");
-          const source = "self.onmessage=async function(event){\n"
+          const source = "var bigIntegerConstructor=BigInt;var window=self;\n"
+            + "self.onmessage=async function(event){\n"
             + helpers
-            + "\nvar bytes=await exporterBuild7z(event.data);self.postMessage(bytes);};";
+            + "\ntry{var bytes=await exporterBuild7z(event.data);self.postMessage({ok:true,bytes:bytes});}"
+            + "catch(error){self.postMessage({ok:false,error:String(error&&error.stack||error)});}"
+            + "};";
           const blob = new Blob([source], { type: "text/javascript" });
-          worker = new Worker(URL.createObjectURL(blob));
+          workerUrl = URL.createObjectURL(blob);
+          worker = new Worker(workerUrl);
         } catch (error) {
+          if (workerUrl) URL.revokeObjectURL(workerUrl);
           reject(error);
           return;
         }
-        const timer = setTimeout(() => {
-          worker.terminate();
-          reject(new Error("7z-worker-timeout"));
-        }, 180000);
-        worker.onmessage = (event) => {
+        let timer = 0;
+        const finish = (failed, value) => {
           clearTimeout(timer);
-          worker.terminate();
-          resolve(event.data);
+          URL.revokeObjectURL(workerUrl);
+          try { worker.terminate(); } catch (terminateError) { /* already gone */ }
+          if (failed) reject(value);
+          else resolve(value);
+        };
+        timer = setTimeout(() => {
+          finish(true, new Error("7z-worker-timeout"));
+        }, 45000);
+        worker.onmessage = (event) => {
+          const data = event.data || {};
+          if (!data.ok || !data.bytes) {
+            finish(true, new Error(data.error || "7z-worker-error"));
+            return;
+          }
+          finish(false, data.bytes);
         };
         worker.onerror = (event) => {
-          clearTimeout(timer);
-          worker.terminate();
-          reject(new Error((event && event.message) || "7z-worker-error"));
+          finish(true, new Error((event && event.message) || "7z-worker-error"));
         };
         try {
           worker.postMessage(files);
         } catch (error) {
-          clearTimeout(timer);
-          worker.terminate();
-          reject(error);
+          finish(true, error);
         }
       });
     },
 
+    async sevenOnPage(files) {
+      let timer;
+      try {
+        return await Promise.race([
+          exporterBuild7z(files),
+          new Promise((resolve, reject) => {
+            timer = setTimeout(() => reject(new Error("7z-page-timeout")), 45000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+
     async saveDebugLadder(files, stamp, raw) {
       const base = (raw ? "chat-debug-raw-" : "chat-debug-") + stamp;
+      UIManager.setExportStatus("Packing the 7z", 0.8);
+      await new Promise((resolve) => setTimeout(resolve, 0));
       try {
         const archiveBytes = await this.sevenInWorker(files);
         this.triggerDebugDownload(archiveBytes, base + ".7z", "application/x-7z-compressed");
-        return "full";
+        return { kind: "full", name: base + ".7z" };
       } catch (error) {
         this._lastError = String(error);
       }
+      UIManager.setExportStatus("Packing the 7z on the page", 0.86);
+      await new Promise((resolve) => setTimeout(resolve, 0));
       try {
         const withoutBodies = files.filter((file) => file.name !== "bodies.json");
         this.triggerDebugDownload(
-          await exporterBuild7z(withoutBodies),
+          await this.sevenOnPage(withoutBodies),
           base + ".7z",
           "application/x-7z-compressed"
         );
-        return "no-bodies";
+        return { kind: "no-bodies", name: base + ".7z" };
       } catch (error) {
         this._lastError = String(error);
       }
+      UIManager.setExportStatus("Saving the debug text", 0.9);
       const meta = files.find((file) => file.name === "meta.json");
       const consoleFile = files.find((file) => file.name === "console.json");
       if (meta) {
@@ -4317,7 +4365,7 @@ async function exporterRead7z(bytes) {
         );
       }
       if (!meta && !consoleFile) throw new Error(this._lastError || "debug-download-failed");
-      return "text";
+      return { kind: "text", name: base + "-meta.json" };
     },
 
     async downloadDebugArchive(raw) {
@@ -4328,7 +4376,13 @@ async function exporterRead7z(bytes) {
         button.textContent = "Saving…";
       }
       if (menuButton) menuButton.disabled = true;
+      let settled = false;
+      const note = (message, ratio) => {
+        UIManager.setExportStatus(message, ratio);
+      };
       try {
+        UIManager.beginExportStatus("Collecting the debug");
+        note("Waiting for open requests", 0.12);
         const deadline = Date.now() + 1500;
         while (Date.now() < deadline) {
           const pending = this.pageNetworkRecords().some(
@@ -4337,6 +4391,7 @@ async function exporterRead7z(bytes) {
           if (!pending) break;
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
+        note("Reading saved responses", 0.28);
         const pageWindow = this.debugPageWindow();
         let bodyReport = {
           bodies: [],
@@ -4357,18 +4412,28 @@ async function exporterRead7z(bytes) {
           bodyReport.truncatedConsole = pageWindow.__exporterDebugState.truncatedConsole || false;
           bodyReport.worker = pageWindow.__exporterDebugState.worker ? "up" : "unavailable";
         }
+        note("Reading storage", 0.42);
+        await new Promise((resolve) => setTimeout(resolve, 0));
         const keepRaw = raw === true;
         const storage = {};
-        for (let index = 0; index < localStorage.length; index++) {
-          const key = localStorage.key(index);
-          const value = localStorage.getItem(key);
-          storage[key] = keepRaw ? value : exporterRedactStoredValue(key, value);
+        try {
+          for (let index = 0; index < localStorage.length; index++) {
+            const key = localStorage.key(index);
+            const value = localStorage.getItem(key);
+            storage[key] = keepRaw ? value : exporterRedactStoredValue(key, value);
+          }
+        } catch (storageError) {
+          storage.__readError = String(storageError);
         }
         const session = {};
-        for (let index = 0; index < sessionStorage.length; index++) {
-          const key = sessionStorage.key(index);
-          const value = sessionStorage.getItem(key);
-          session[key] = keepRaw ? value : exporterRedactStoredValue(key, value);
+        try {
+          for (let index = 0; index < sessionStorage.length; index++) {
+            const key = sessionStorage.key(index);
+            const value = sessionStorage.getItem(key);
+            session[key] = keepRaw ? value : exporterRedactStoredValue(key, value);
+          }
+        } catch (storageError) {
+          session.__readError = String(storageError);
         }
         const cookie = keepRaw
           ? String(document.cookie || "")
@@ -4385,7 +4450,9 @@ async function exporterRead7z(bytes) {
         }));
         const connection = navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
         const consoleEntries = Array.isArray(pageWindow.__exporterConsole) ? pageWindow.__exporterConsole : [];
-        const pageHtml = document.documentElement.outerHTML;
+        note("Reading the page", 0.58);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        const pageHtml = document.documentElement ? document.documentElement.outerHTML : "";
         const pageText = document.body ? document.body.innerText : "";
         const files = [
           {
@@ -4446,11 +4513,20 @@ async function exporterRead7z(bytes) {
           { name: "bodies.json", text: JSON.stringify(exporterCopyBodies(bodyReport.bodies, keepRaw), null, 2) },
         ];
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-        await this.saveDebugLadder(files, stamp, keepRaw);
+        const saved = await this.saveDebugLadder(files, stamp, keepRaw);
+        settled = true;
+        if (saved.kind === "text") {
+          UIManager.finishExportStatus("Saved " + saved.name + " (7z failed: " + this._lastError + ")", false);
+        } else {
+          UIManager.finishExportStatus("Saved " + saved.name, true);
+        }
       } catch (error) {
         this._lastError = String(error);
+        settled = true;
+        UIManager.finishExportStatus("Debug failed: " + error, false);
         alert("Debug 7z failed: " + error);
       } finally {
+        if (!settled) UIManager.finishExportStatus("Debug stopped", false);
         if (button) {
           button.disabled = false;
           button.textContent = "Debug";
