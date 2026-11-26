@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.58
+// @version      3.3.59
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.58";
+  const EXPORTER_VERSION = "3.3.59";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -4510,6 +4510,7 @@ async function exporterRead7z(bytes) {
           { name: "network.json", text: JSON.stringify(exporterCopyNetworkLog(this.pageNetworkLog(), keepRaw), null, 2) },
           { name: "resources.json", text: JSON.stringify(resources, null, 2) },
           { name: "console.json", text: JSON.stringify(exporterCopyConsole(consoleEntries, keepRaw), null, 2) },
+          { name: "match.json", text: this.grokMatchDebugReport() },
           { name: "bodies.json", text: JSON.stringify(exporterCopyBodies(bodyReport.bodies, keepRaw), null, 2) },
         ];
         const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -5611,6 +5612,63 @@ async function exporterRead7z(bytes) {
         (msg) => msg._bubbleSeen || msg._textSource === "bubble"
       ).length;
       return { matched: matched, total: ai.length };
+    },
+
+    grokMatchDebugReport() {
+      const chat = this._grokFullChat;
+      const progress = this.grokMatchProgress(chat);
+      const bubbles = this.captureVisibleGrokBubbles();
+      const messages = chat && chat.messages ? chat.messages : [];
+      const rows = [];
+      for (let index = 0; index < messages.length; index++) {
+        const msg = messages[index];
+        if (!msg) continue;
+        const responseId = msg.responseId || "";
+        const apiText = typeof msg._apiMessage === "string" ? msg._apiMessage : "";
+        const cleaned = typeof msg.contentMarkdown === "string" ? msg.contentMarkdown : "";
+        const domText = bubbles.has(responseId) ? (bubbles.get(responseId) || "") : "";
+        const mounted = !!(responseId && document.getElementById("response-" + responseId));
+        let cut = null;
+        if (msg.author === "ai" && domText && apiText) {
+          const result = this.grokBubbleCut(apiText, domText);
+          cut = typeof result === "number" ? result : "no-cut";
+        }
+        const kept = this._grokKeptBubbles && responseId
+          ? this._grokKeptBubbles.get(responseId)
+          : null;
+        const matched = !!(msg._bubbleSeen || msg._textSource === "bubble");
+        const previewSource = cleaned || apiText;
+        const row = {
+          index: index,
+          author: msg.author || "",
+          responseId: responseId,
+          partial: !!msg.partial,
+          interrupted: !!msg._interrupted,
+          bubbleSeen: !!msg._bubbleSeen,
+          textSource: msg._textSource || "",
+          mounted: mounted,
+          apiChars: apiText.length,
+          cleanedChars: cleaned.length,
+          thinkingChars: typeof msg.thinking === "string" ? msg.thinking.length : 0,
+          domChars: domText.length,
+          cut: cut,
+          keptCut: kept && typeof kept.cut === "number" ? kept.cut : null,
+          preview: previewSource.replace(/\s+/g, " ").trim().slice(0, 240),
+        };
+        if (msg.author === "ai" && !msg.partial && !matched) {
+          row.cleaned = cleaned;
+          row.apiText = apiText;
+          row.domText = domText;
+        }
+        rows.push(row);
+      }
+      return JSON.stringify({
+        locationKey: this._grokFullChatKey || "",
+        source: (chat && chat._source) || "",
+        matched: progress.matched,
+        total: progress.total,
+        messages: rows,
+      }, null, 2);
     },
 
     updateGrokMatchStatus(chat) {
