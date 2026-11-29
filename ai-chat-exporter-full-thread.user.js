@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.63
+// @version      3.3.65
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.63";
+  const EXPORTER_VERSION = "3.3.65";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -4790,6 +4790,7 @@ async function exporterRead7z(bytes) {
       if (card.browsePage && card.browsePage.args) {
         return "Opened `" + (card.browsePage.args.url || "") + "`";
       }
+      if (card.viewImage) return "Viewed an image";
       if (card.mcp) {
         const name = card.mcp.toolName || "tool";
         const raw = card.mcp.toolArgsJson || "";
@@ -4797,6 +4798,134 @@ async function exporterRead7z(bytes) {
       }
       if (card.initTerminalSession) return "Opened a terminal";
       return "";
+    },
+
+    grokToolResultText(node) {
+      if (!node || typeof node !== "object") return "";
+      const names = ["result", "output", "stdout", "stderr", "content", "response", "toolResult"];
+      for (const name of names) {
+        const value = node[name];
+        if (typeof value === "string" && value.trim()) return value.trim();
+        if (value && typeof value === "object") {
+          try {
+            return JSON.stringify(value);
+          } catch (error) {
+            return "";
+          }
+        }
+      }
+      return "";
+    },
+
+    grokToolUsageResultText(item) {
+      if (!item || typeof item !== "object") return "";
+      const web = item.webSearchResults && item.webSearchResults.results;
+      if (Array.isArray(web) && web.length) {
+        const lines = [];
+        for (const result of web) {
+          if (!result || !result.url) continue;
+          const title = String(result.title || result.url).replace(/\s+/g, " ").trim();
+          lines.push(title + "\n" + result.url);
+        }
+        if (lines.length) return lines.join("\n");
+      }
+      return this.grokToolResultText(item);
+    },
+
+    grokToolCallFromCard(card) {
+      if (!card || typeof card !== "object") return null;
+      const kinds = [
+        ["bash", "bash"],
+        ["read_file", "readFile"],
+        ["edit_file", "editFile"],
+        ["grep", "grep"],
+        ["list_dir", "listDir"],
+        ["web_search", "webSearch"],
+        ["browse_page", "browsePage"],
+        ["view_image", "viewImage"],
+      ];
+      for (let index = 0; index < kinds.length; index++) {
+        const name = kinds[index][0];
+        const key = kinds[index][1];
+        const node = card[key];
+        if (!node) continue;
+        const args = node.args && typeof node.args === "object" ? node.args : {};
+        const call = { name: name, arguments: args };
+        const result = this.grokToolResultText(node) || this.grokToolResultText(card);
+        if (result) call.result = result;
+        return call;
+      }
+      if (card.mcp) {
+        let args = {};
+        const raw = card.mcp.toolArgsJson || "";
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            args = parsed && typeof parsed === "object" ? parsed : { json: raw };
+          } catch (error) {
+            args = { json: raw };
+          }
+        }
+        const call = { name: card.mcp.toolName || "mcp", arguments: args };
+        const result = this.grokToolResultText(card.mcp);
+        if (result) call.result = result;
+        return call;
+      }
+      if (card.initTerminalSession) {
+        const args = card.initTerminalSession.args;
+        return { name: "init_terminal", arguments: args && typeof args === "object" ? args : {} };
+      }
+      const keys = Object.keys(card).filter((key) => key !== "toolUsageCardId");
+      if (!keys.length) return null;
+      const key = keys[0];
+      const node = card[key];
+      const args = node && node.args && typeof node.args === "object" ? node.args : {};
+      const call = { name: key, arguments: args };
+      const result = this.grokToolResultText(node);
+      if (result) call.result = result;
+      return call;
+    },
+
+    grokToolCallList(resp) {
+      const steps = resp && resp.steps;
+      if (!Array.isArray(steps)) return [];
+      const calls = [];
+      for (const step of steps) {
+        const tags = (step && step.tags) || [];
+        if (tags.includes("tool_usage_card")) {
+          const resultsById = new Map();
+          for (const item of step.toolUsageResults || []) {
+            if (item && item.toolUsageCardId) resultsById.set(item.toolUsageCardId, item);
+          }
+          for (const card of step.toolUsageCards || []) {
+            const call = this.grokToolCallFromCard(card);
+            if (!call) continue;
+            const packed = card.toolUsageCardId ? resultsById.get(card.toolUsageCardId) : null;
+            const result = this.grokToolUsageResultText(packed) || this.grokToolResultText(step);
+            if (result && !call.result) call.result = result;
+            calls.push(call);
+          }
+        }
+        if (!tags.includes("raw_function_result")) continue;
+        const results = step.webSearchResults || [];
+        const lines = [];
+        for (const result of results) {
+          if (!result || !result.url) continue;
+          const title = String(result.title || result.url).replace(/\s+/g, " ").trim();
+          lines.push(title + "\n" + result.url);
+        }
+        if (!lines.length) continue;
+        for (let index = calls.length - 1; index >= 0; index--) {
+          if (calls[index].name === "web_search" && !calls[index].result) {
+            calls[index].result = lines.join("\n");
+            break;
+          }
+        }
+      }
+      for (let index = 0; index < calls.length; index++) {
+        calls[index].id = "call-" + (index + 1);
+      }
+      return calls;
     },
 
     grokThoughtMarkdown(resp) {
@@ -5085,12 +5214,13 @@ async function exporterRead7z(bytes) {
           Object.assign({}, resp, { message: rawMessage })
         );
         const thinking = author === "ai" ? this.grokThoughtMarkdown(resp) : "";
-        if (!content && !thinking) {
+        const toolCalls = author === "ai" ? this.grokToolCallList(resp) : [];
+        if (!content && !thinking && !toolCalls.length) {
           // Keep an empty user turn so the following reply stays with its question.
           if (author !== "user") continue;
         }
         const body = content || "";
-        messages.push({
+        const record = {
           id: `${author}-${chatIndex}-${responseId || messages.length}`,
           responseId,
           author,
@@ -5108,7 +5238,9 @@ async function exporterRead7z(bytes) {
           _resp: resp,
           timestamp: resp.createTime ? new Date(resp.createTime) : new Date(),
           originalIndex: chatIndex,
-        });
+        };
+        if (toolCalls.length) record.toolCalls = toolCalls;
+        messages.push(record);
         if (author === "ai") chatIndex++;
       }
 
@@ -6961,6 +7093,15 @@ async function exporterRead7z(bytes) {
       const template = this.trainingTemplates()[templateName];
       if (!template) return "";
       const rows = Array.isArray(messages) ? messages : [];
+      const qwenTool = (call) => {
+        const args = call && call.arguments && typeof call.arguments === "object" ? call.arguments : {};
+        const params = Object.keys(args).map((name) => {
+          const value = args[name];
+          const text = typeof value === "string" ? value : JSON.stringify(value);
+          return template.parameterOpen + name + ">\n" + text + "\n" + template.parameterClose;
+        }).join("\n");
+        return template.toolOpen + template.functionOpen + (call.name || "tool") + ">\n" + params + "\n" + template.functionClose + "\n" + template.toolClose;
+      };
       if (template.id === "qwen") {
         return rows.map((message) => {
           const role = message.role || "user";
@@ -6968,6 +7109,11 @@ async function exporterRead7z(bytes) {
           const trace = message.reasoning_content || "";
           if (role === "assistant" && trace) {
             body = template.thinkingOpen + trace + template.thinkingClose + body;
+          }
+          const calls = role === "assistant" && Array.isArray(message.tool_calls) ? message.tool_calls : [];
+          if (calls.length) {
+            const rendered = calls.map(qwenTool).join("\n");
+            body = body ? body.replace(/\s+$/, "") + "\n" + rendered : rendered;
           }
           return template.turnOpen + role + "\n" + body + "\n" + template.turnClose;
         }).join("\n");
@@ -6979,17 +7125,74 @@ async function exporterRead7z(bytes) {
         parts.push(roles.system + template.textOpen + effortLine + "\n" + template.turnClose);
       }
       for (const message of rows) {
+        if (message.role === "tool") {
+          parts.push(roles.tool + template.textOpen + (message.content || "") + "\n" + template.turnClose);
+          continue;
+        }
         const role = roles[message.role] || roles.user;
         const trace = message.reasoning_content || "";
         if (message.role === "assistant" && trace) {
           parts.push(role + template.thinkingOpen + trace + "\n" + template.turnClose);
         }
+        const calls = message.role === "assistant" && Array.isArray(message.tool_calls) ? message.tool_calls : [];
+        for (const call of calls) {
+          const payload = JSON.stringify({
+            name: call.name || "tool",
+            arguments: call.arguments || {},
+          });
+          parts.push(role + template.xmlOpen + payload + "\n" + template.turnClose);
+        }
         const text = message.content || "";
-        if (text || message.role !== "assistant" || !trace) {
+        if (text || (!trace && !calls.length)) {
           parts.push(role + template.textOpen + text + "\n" + template.turnClose);
         }
       }
       return parts.join("\n");
+    },
+
+    trainingRows(message) {
+      const calls = Array.isArray(message.toolCalls) ? message.toolCalls : [];
+      const row = {
+        role: message.role,
+        content: message.content || "",
+      };
+      if (message.thinking) row.reasoning_content = message.thinking;
+      if (message.role === "assistant" && message.model) row.model = message.model;
+      if (message.modelVersion) row.modelVersion = message.modelVersion;
+      if (!calls.length) return [row];
+      const rows = [];
+      for (let index = 0; index < calls.length; index++) {
+        const call = calls[index];
+        const callId = call.id || ("call-" + (index + 1));
+        const assistant = {
+          role: "assistant",
+          content: "",
+          tool_calls: [{
+            id: callId,
+            name: call.name,
+            arguments: call.arguments || {},
+          }],
+        };
+        if (index === 0 && message.thinking) assistant.reasoning_content = message.thinking;
+        if (index === 0 && message.model) assistant.model = message.model;
+        if (index === 0 && message.modelVersion) assistant.modelVersion = message.modelVersion;
+        rows.push(assistant);
+        if (!call.result) continue;
+        rows.push({
+          role: "tool",
+          name: call.name,
+          tool_call_id: callId,
+          content: call.result,
+        });
+      }
+      const answer = {
+        role: "assistant",
+        content: message.content || "",
+      };
+      if (message.model) answer.model = message.model;
+      if (message.modelVersion) answer.modelVersion = message.modelVersion;
+      rows.push(answer);
+      return rows;
     },
 
     formatToJSON(chatData, turndownServiceInstance) {
@@ -7198,6 +7401,7 @@ async function exporterRead7z(bytes) {
         if (msg._interrupted) record.interrupted = true;
         const trace = !isUser && typeof msg.thinking === "string" ? msg.thinking.trim() : "";
         if (trace) record.thinking = trace;
+        if (Array.isArray(msg.toolCalls) && msg.toolCalls.length) record.toolCalls = msg.toolCalls;
         if (files.length) record.files = files.map(publicFile);
         messages.push(record);
         if (isUser) {
@@ -7213,6 +7417,7 @@ async function exporterRead7z(bytes) {
             modelVersion: record.modelVersion || "",
             content: content,
             thinking: trace,
+            toolCalls: record.toolCalls || [],
             interrupted: msg._interrupted === true,
           }],
         });
@@ -7220,7 +7425,7 @@ async function exporterRead7z(bytes) {
         pendingFiles = [];
       });
       const dataset = {
-        schema: 2,
+        schema: 3,
         source: {
           platform: model,
           title: chatData.title,
@@ -7239,21 +7444,17 @@ async function exporterRead7z(bytes) {
         },
         training: {
           reasoningField: "reasoning_content",
+          toolField: "tool_calls",
           templates: ChatExporter.trainingTemplates(),
         },
         messages: messages,
         turns: turns,
       };
-      const trainMessages = messages.map((message) => {
-        const row = {
-          role: message.role,
-          content: message.content || "",
-        };
-        if (message.thinking) row.reasoning_content = message.thinking;
-        if (message.role === "assistant" && message.model) row.model = message.model;
-        if (message.modelVersion) row.modelVersion = message.modelVersion;
-        return row;
-      });
+      const trainMessages = [];
+      for (const message of messages) {
+        const rows = ChatExporter.trainingRows(message);
+        for (const row of rows) trainMessages.push(row);
+      }
       const trainLine = JSON.stringify({
         templates: ChatExporter.trainingTemplates(),
         messages: trainMessages,
