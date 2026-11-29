@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.61
+// @version      3.3.62
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -14,7 +14,7 @@
 // @match        https://grok.com/*
 // @match        https://www.kimi.ai/*
 // @match        https://kimi.ai/*
-// @match        https://search.brave.com/ask*
+// @match        https://search.brave.com/*
 // @connect      www.kimi.ai
 // @connect      kimi.ai
 // @match        http://localhost/*
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.61";
+  const EXPORTER_VERSION = "3.3.62";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1879,7 +1879,8 @@
   }
 
   const HOSTNAME = window.location.hostname;
-  const CURRENT_PLATFORM = (() => {
+
+  function detectCurrentPlatform() {
     if (CHATGPT_HOSTNAMES.some((host) => HOSTNAME.includes(host))) {
       return CHATGPT;
     }
@@ -1908,7 +1909,9 @@
       return OPEN_WEBUI;
     }
     return "unknown";
-  })();
+  }
+
+  let CURRENT_PLATFORM = detectCurrentPlatform();
 
   // --- Markdown Formatting Constants ---
   const DEFAULT_CHAT_TITLE = "chat";
@@ -10283,13 +10286,54 @@ async function exporterRead7z(bytes) {
   // --- Script Initialization ---
   const onBraveSearch =
     HOSTNAME === "search.brave.com" || HOSTNAME.endsWith(".search.brave.com");
+
+  function braveAskPath() {
+    return location.pathname === "/ask" || location.pathname.startsWith("/ask/");
+  }
+
+  let braveAskUiStarted = false;
+
+  function startBraveAskUi() {
+    if (braveAskUiStarted || !onBraveSearch || !braveAskPath()) return;
+    braveAskUiStarted = true;
+    CURRENT_PLATFORM = BRAVE;
+    UIManager.init();
+  }
+
+  function watchBraveAskArrival() {
+    if (!onBraveSearch || braveAskPath()) return;
+    const notify = () => startBraveAskUi();
+    window.addEventListener("popstate", notify);
+    window.addEventListener("hashchange", notify);
+    const wrapHistory = (name) => {
+      const original = history[name];
+      if (typeof original !== "function" || original.__exporterBraveWrapped) return;
+      const wrapped = function () {
+        const result = original.apply(this, arguments);
+        notify();
+        return result;
+      };
+      wrapped.__exporterBraveWrapped = true;
+      history[name] = wrapped;
+    };
+    wrapHistory("pushState");
+    wrapHistory("replaceState");
+    const timer = setInterval(() => {
+      if (!braveAskPath()) return;
+      clearInterval(timer);
+      startBraveAskUi();
+    }, 400);
+  }
+
   if (window.__EXPORTER_TEST_HOOK__) {
     window.__chatExporter = ChatExporter;
     window.__exporterBuild7z = exporterBuild7z;
     window.__exporterRead7z = exporterRead7z;
   } else if (onBraveSearch && CURRENT_PLATFORM !== BRAVE) {
-    // Regular Brave results. Stay out of the way until an Ask page loads.
+    // Search results load first. Ask is a new address with no reload, so wait for it.
+    watchBraveAskArrival();
   } else {
+    if (CURRENT_PLATFORM === BRAVE) braveAskUiStarted = true;
     UIManager.init();
   }
 })();
