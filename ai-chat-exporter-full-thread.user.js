@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.62
+// @version      3.3.63
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.62";
+  const EXPORTER_VERSION = "3.3.63";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -6912,12 +6912,86 @@ async function exporterRead7z(bytes) {
     },
 
     /**
-     * Converts standardized chat data to JSON format.
-     * This function now expects a pre-filtered `chatData`.
-     * @param {object} chatData - The standardized chat data (already filtered).
-     * @param {TurndownService} turndownServiceInstance - Configured TurndownService.
-     * @returns {{output: string, fileName: string}} JSON string and filename.
+     * Control tokens for the training row. The row itself stays messages.
+     * A loader picks one of these names and renders. It does not train the
+     * other model's tokens.
      */
+    trainingTemplates() {
+      return {
+        qwen: {
+          id: "qwen",
+          turnOpen: "<|im_start|>",
+          turnClose: "<|im_end|>",
+          thinkingOpen: "<think>\n",
+          thinkingClose: "\n</think>\n\n",
+          toolOpen: "<tool_call>\n",
+          toolClose: "</tool_call>",
+          functionOpen: "<function=",
+          functionClose: "</function>",
+          parameterOpen: "<parameter=",
+          parameterClose: "</parameter>",
+        },
+        inkling: {
+          id: "inkling",
+          roles: {
+            user: "<|message_user|>",
+            assistant: "<|message_model|>",
+            system: "<|message_system|>",
+            tool: "<|message_tool|>",
+          },
+          thinkingOpen: "<|content_thinking|>\n",
+          textOpen: "<|content_text|>\n",
+          xmlOpen: "<|content_xml|>\n",
+          turnClose: "<|end_message|>",
+          toolDeclare: "tool_declare",
+          effortSystem: "Thinking effort level: {value}",
+          effort: {
+            none: 0,
+            minimal: 0.1,
+            low: 0.2,
+            medium: 0.7,
+            high: 0.9,
+            xhigh: 0.99,
+          },
+        },
+      };
+    },
+
+    renderTrainingText(messages, templateName, effortName) {
+      const template = this.trainingTemplates()[templateName];
+      if (!template) return "";
+      const rows = Array.isArray(messages) ? messages : [];
+      if (template.id === "qwen") {
+        return rows.map((message) => {
+          const role = message.role || "user";
+          let body = message.content || "";
+          const trace = message.reasoning_content || "";
+          if (role === "assistant" && trace) {
+            body = template.thinkingOpen + trace + template.thinkingClose + body;
+          }
+          return template.turnOpen + role + "\n" + body + "\n" + template.turnClose;
+        }).join("\n");
+      }
+      const roles = template.roles;
+      const parts = [];
+      if (effortName && template.effort && Object.prototype.hasOwnProperty.call(template.effort, effortName)) {
+        const effortLine = template.effortSystem.replace("{value}", String(template.effort[effortName]));
+        parts.push(roles.system + template.textOpen + effortLine + "\n" + template.turnClose);
+      }
+      for (const message of rows) {
+        const role = roles[message.role] || roles.user;
+        const trace = message.reasoning_content || "";
+        if (message.role === "assistant" && trace) {
+          parts.push(role + template.thinkingOpen + trace + "\n" + template.turnClose);
+        }
+        const text = message.content || "";
+        if (text || message.role !== "assistant" || !trace) {
+          parts.push(role + template.textOpen + text + "\n" + template.turnClose);
+        }
+      }
+      return parts.join("\n");
+    },
+
     formatToJSON(chatData, turndownServiceInstance) {
       const processMessageContent = function (msg) {
         if (msg.author === "user") {
@@ -7146,7 +7220,7 @@ async function exporterRead7z(bytes) {
         pendingFiles = [];
       });
       const dataset = {
-        schema: 1,
+        schema: 2,
         source: {
           platform: model,
           title: chatData.title,
@@ -7163,21 +7237,26 @@ async function exporterRead7z(bytes) {
             label: ChatExporter.grokModelLabel(entry),
           })),
         },
+        training: {
+          reasoningField: "reasoning_content",
+          templates: ChatExporter.trainingTemplates(),
+        },
         messages: messages,
         turns: turns,
       };
+      const trainMessages = messages.map((message) => {
+        const row = {
+          role: message.role,
+          content: message.content || "",
+        };
+        if (message.thinking) row.reasoning_content = message.thinking;
+        if (message.role === "assistant" && message.model) row.model = message.model;
+        if (message.modelVersion) row.modelVersion = message.modelVersion;
+        return row;
+      });
       const trainLine = JSON.stringify({
-        messages: messages.map((message) => {
-          const answer = message.content || "";
-          const trace = message.thinking || "";
-          const row = {
-            role: message.role,
-            content: trace ? "<think>\n" + trace + "\n</think>\n\n" + answer : answer,
-          };
-          if (message.role === "assistant" && message.model) row.model = message.model;
-          if (message.modelVersion) row.modelVersion = message.modelVersion;
-          return row;
-        }),
+        templates: ChatExporter.trainingTemplates(),
+        messages: trainMessages,
       }) + "\n";
       const base = markdown.fileName.replace(/\.md$/i, "");
       return {
