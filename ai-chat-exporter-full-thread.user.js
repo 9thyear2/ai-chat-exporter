@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.65
+// @version      3.3.67
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.65";
+  const EXPORTER_VERSION = "3.3.67";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -1825,7 +1825,7 @@
   const BRAVE = "brave";
   const BRAVE_HOSTNAMES = ["search.brave.com"];
   const GROK_MESSAGE_SELECTOR = "div[id^='response-']";
-  const GROK_CONTENT_SELECTOR = ".response-content-markdown";
+  const GROK_CONTENT_SELECTOR = ".response-content-markdown, [data-response-markdown='true']";
   const GROK_USER_INDICATOR = ".items-end";
 
   const OPEN_WEBUI = "openwebui";
@@ -3242,14 +3242,28 @@ async function exporterRead7z(bytes) {
           uploads = this.claudeUploads(item);
         } else {
           const thoughts = [];
-          item.querySelectorAll("[data-cds='TurnStatus']").forEach((status) => {
-            const label = status.querySelector("[id$='-label']");
-            const line = ((label ? label.innerText : status.innerText) || "").replace(/\s+/g, " ").trim();
+          const pushThought = (value) => {
+            const line = String(value || "").trim();
             if (line && thoughts.indexOf(line) < 0) thoughts.push(line);
+          };
+          item.querySelectorAll("[data-cds-row-title], [data-cds='TurnStatusStep'] .standard-markdown").forEach((node) => {
+            if (node.closest && !node.closest("[data-cds='TurnStatus'], [data-cds='TurnStatusStep']")) return;
+            const fromTitle = node.getAttribute && node.getAttribute("data-cds-row-title");
+            const line = String(fromTitle || node.innerText || "").replace(/\s+/g, " ").trim();
+            if (!line || thoughts[thoughts.length - 1] === line) return;
+            thoughts.push(line);
           });
+          if (!thoughts.length) {
+            item.querySelectorAll("[data-cds='TurnStatus']").forEach((status) => {
+              const label = status.querySelector("[id$='-label']");
+              const line = ((label ? label.innerText : status.innerText) || "").replace(/\s+/g, " ").trim();
+              pushThought(line);
+            });
+          }
           thinking = thoughts.join("\n\n");
           const holder = root.createElement ? root.createElement("div") : document.createElement("div");
           item.querySelectorAll(".standard-markdown").forEach((block) => {
+            if (block.closest && block.closest("[data-cds='TurnStatusStep'], [data-cds='TurnStatus']")) return;
             holder.appendChild(block.cloneNode(true));
           });
           messageContentHtml = holder;
@@ -3358,6 +3372,8 @@ async function exporterRead7z(bytes) {
     claudeParts(record) {
       const texts = [];
       const thoughts = [];
+      const toolCalls = [];
+      const pending = new Map();
       const pushText = (value) => {
         const text = String(value || "").trim();
         if (text) texts.push(text);
@@ -3378,14 +3394,35 @@ async function exporterRead7z(bytes) {
           pushThought(block.thinking || block.text || block.reasoning);
           return;
         }
-        if (kind === "tool_use" || kind === "server_tool_use" || kind === "tool_result") {
-          pushThought(block.name || kind);
+        if (kind === "tool_use" || kind === "server_tool_use") {
+          const call = {
+            id: String(block.id || ("call-" + (toolCalls.length + 1))),
+            name: String(block.name || "tool"),
+            arguments: block.input && typeof block.input === "object" ? block.input : {},
+          };
+          toolCalls.push(call);
+          if (call.id) pending.set(call.id, call);
+          return;
+        }
+        if (kind === "tool_result") {
+          const id = String(block.tool_use_id || block.toolUseId || "");
+          let text = "";
+          if (typeof block.content === "string") text = block.content;
+          else if (Array.isArray(block.content)) {
+            text = block.content.map((part) => {
+              if (!part) return "";
+              if (typeof part === "string") return part;
+              return part.text || part.content || "";
+            }).filter(Boolean).join("\n");
+          }
+          const call = id ? pending.get(id) : null;
+          if (call && text.trim()) call.result = text.trim();
           return;
         }
         if (typeof block.text === "string") pushText(block.text);
       });
       if (!texts.length && record && typeof record.text === "string") pushText(record.text);
-      return { text: texts.join("\n\n"), thinking: thoughts.join("\n\n") };
+      return { text: texts.join("\n\n"), thinking: thoughts.join("\n\n"), toolCalls: toolCalls };
     },
 
     claudeChatFromApi(data) {
@@ -3398,7 +3435,7 @@ async function exporterRead7z(bytes) {
         const author = sender === "human" || sender === "user" ? "user" : (sender === "assistant" ? "ai" : "");
         if (!author) return;
         const parts = this.claudeParts(record);
-        if (!parts.text && !parts.thinking) return;
+        if (!parts.text && !parts.thinking && !(parts.toolCalls && parts.toolCalls.length)) return;
         const responseId = String(record.uuid || record.id || record.message_uuid || "");
         const uploads = [];
         []
@@ -3414,7 +3451,7 @@ async function exporterRead7z(bytes) {
               mediaType: String(file.file_type || file.fileType || file.media_type || ""),
             });
           });
-        messages.push({
+        const recordMessage = {
           id: author + "-" + chatIndex + "-" + (responseId || messages.length),
           responseId: responseId,
           author: author,
@@ -3426,7 +3463,9 @@ async function exporterRead7z(bytes) {
           uploads: uploads,
           timestamp: record.created_at ? new Date(record.created_at) : new Date(),
           originalIndex: chatIndex,
-        });
+        };
+        if (parts.toolCalls && parts.toolCalls.length) recordMessage.toolCalls = parts.toolCalls;
+        messages.push(recordMessage);
         if (author === "ai") chatIndex += 1;
       });
       if (!messages.length) return null;
@@ -3553,6 +3592,29 @@ async function exporterRead7z(bytes) {
       }, 700);
     },
 
+    claudeApplyVisibleThoughts(chat) {
+      if (!chat || !Array.isArray(chat.messages) || typeof document === "undefined") return chat;
+      const byId = new Map();
+      document.querySelectorAll("[data-testid='assistant-message']").forEach((node) => {
+        const id = this.claudeNodeId(node);
+        const thoughts = [];
+        node.querySelectorAll("[data-cds-row-title], [data-cds='TurnStatusStep'] .standard-markdown").forEach((row) => {
+          if (row.closest && !row.closest("[data-cds='TurnStatus'], [data-cds='TurnStatusStep']")) return;
+          const fromTitle = row.getAttribute && row.getAttribute("data-cds-row-title");
+          const line = String(fromTitle || row.innerText || "").replace(/\s+/g, " ").trim();
+          if (!line || thoughts[thoughts.length - 1] === line) return;
+          thoughts.push(line);
+        });
+        if (id && thoughts.length) byId.set(id, thoughts.join("\n\n"));
+      });
+      chat.messages.forEach((message) => {
+        if (!message || message.author !== "ai") return;
+        const visible = byId.get(message.responseId) || "";
+        if (visible.length > (message.thinking || "").length) message.thinking = visible;
+      });
+      return chat;
+    },
+
     async ensureClaudeChat({ force = false } = {}) {
       const key = this.claudeLocationKey();
       if (!force && this.claudeCacheCoversDom()) return this._claudeFullChat;
@@ -3565,6 +3627,7 @@ async function exporterRead7z(bytes) {
           console.warn("Claude full-thread API failed. Keeping the messages that scrolled into view.", error);
         }
         if (data && data.messages && data.messages.length) {
+          this.claudeApplyVisibleThoughts(data);
           this._claudeFullChat = data;
           this._claudeFullChatKey = key;
           UIManager.generateOutlineContent();
@@ -4567,12 +4630,7 @@ async function exporterRead7z(bytes) {
         const fallbackText = (item.innerText || "").trim();
         if (!messageContentElem && !fallbackText) continue;
 
-        const textSourceElem = messageContentElem
-          ? isUser
-            ? messageContentElem
-            : item.querySelector(".response-content-markdown") ||
-              messageContentElem
-          : null;
+        const textSourceElem = messageContentElem || null;
 
         const messageId = `${author}-${chatIndex}-${(item.id || "").replace(/^response-/, "") || "dom"}`;
 
@@ -5783,6 +5841,15 @@ async function exporterRead7z(bytes) {
     },
 
     grokMatchDebugReport() {
+      if (CURRENT_PLATFORM !== GROK) {
+        return JSON.stringify({
+          platform: CURRENT_PLATFORM,
+          scrollMatch: "grok-only",
+          matched: null,
+          total: null,
+          messages: [],
+        }, null, 2);
+      }
       const chat = this._grokFullChat;
       const progress = this.grokMatchProgress(chat);
       const bubbles = this.captureVisibleGrokBubbles();
@@ -9089,6 +9156,7 @@ async function exporterRead7z(bytes) {
     },
 
     addExportControls() {
+      if (!document.body) return;
       if (document.querySelector(`#${EXPORT_CONTAINER_ID}`)) {
         return;
       }
@@ -9440,6 +9508,7 @@ async function exporterRead7z(bytes) {
     addOutlineControls() {
       let outlineContainer = document.querySelector(`#${OUTLINE_CONTAINER_ID}`);
       if (!outlineContainer) {
+        if (!document.body) return;
         outlineContainer = document.createElement("div");
         outlineContainer.id = OUTLINE_CONTAINER_ID;
         document.body.appendChild(outlineContainer);
