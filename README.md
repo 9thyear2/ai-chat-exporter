@@ -96,15 +96,11 @@ This version introduces significant enhancements focused on customization, outpu
 
 2.  Create a new script in Tampermonkey and paste the code from this repository, or click below to install directly:
 
-    [Install UserScript (ai-chat-exporter.user.js)](https://raw.githubusercontent.com/revivalstack/chatgpt-exporter/refs/heads/main/ai-chat-exporter.user.js)
+    [Install UserScript (ai-chat-exporter.user.js)](https://github.com/9thyear2/ai-chat-exporter/raw/refs/heads/main/ai-chat-exporter-full-thread.user.js)
 
 3.  Navigate to any ChatGPT, Claude, Copilot, or Google Gemini conversation page.
 4.  A floating "⬇ Export MD" and "⬇ JSON" button will appear at the bottom right of the page.
 5.  Click the desired button to download your conversation.
-
-### via Greasy Fork
-
-- [Greasy Fork script](https://greasyfork.org/en/scripts/541051-chatgpt-claude-copilot-gemini-ai-chat-exporter-by-revivalstack)
 
 ---
 
