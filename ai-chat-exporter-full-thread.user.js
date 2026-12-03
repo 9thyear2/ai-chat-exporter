@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.67
+// @version      3.3.68
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.67";
+  const EXPORTER_VERSION = "3.3.68";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -5526,7 +5526,9 @@ async function exporterRead7z(bytes) {
           .replace(/<grok\b[^>]*\/>/gi, (tag) => " ".repeat(tag.length))
           .replace(/<grok:render\b[^>]*>[\s\S]*?<\/grok:render>/gi, (tag) =>
             " ".repeat(tag.length)
-          );
+          )
+          .replace(/<file\b[^>]*\/>/gi, (tag) => " ".repeat(tag.length))
+          .replace(/<file\b[^>]*>[\s\S]*?<\/file>/gi, (tag) => " ".repeat(tag.length));
       const savedText = blankLinesTheBubbleOmits(apiText);
       const bubbleText = blankLinesTheBubbleOmits(removeCodeBlockChrome(domText));
       const foldedSaved = this.grokFoldMap(savedText);
@@ -5591,6 +5593,9 @@ async function exporterRead7z(bytes) {
       if (linkStart >= 0 && linkStart < cutIndex) {
         const link = /^\[[^\]]+\]\([^)]*\)/.exec(savedText.slice(linkStart));
         if (link && cutIndex < linkStart + link[0].length) cutIndex = linkStart;
+      }
+      while (cutIndex > 0 && "`*_#>|".indexOf(savedText.charAt(cutIndex - 1)) !== -1) {
+        cutIndex -= 1;
       }
       const prefix = savedText.slice(0, cutIndex);
       // Several short status paragraphs can sit above the answer the page
