@@ -13,7 +13,9 @@ This is a fork of [RevivalStack's exporter](https://github.com/revivalstack/ai-c
 
 The script does not set an update URL. If Tampermonkey is pointed at the Greasy Fork release, it will replace this build with 3.1.0.
 
-Open a chat. A bar sits at the bottom right: **Export**, **↓ JSON**, **⚙️**, and **Debug**.
+Open a chat. A bar sits at the bottom right: **Export**, **↓ JSON**, **⚙️**, and **Debug**. On Grok the badge at the left of that bar counts replies as you scroll.
+
+![Export bar. The badge reads matched once every reply on screen lines up.](images/exporter-bar.png)
 
 ## Sites
 
@@ -39,6 +41,8 @@ Open a chat. A bar sits at the bottom right: **Export**, **↓ JSON**, **⚙️*
 | `name.dataset.json` | Neutral messages: `content`, `thinking`, and `toolCalls`. Schema 3. |
 | `name.train.jsonl` | Those messages expanded into turns, plus both prompt templates. |
 | attached files | Included when the page still has the bytes, unless you unchecked them. |
+
+![A 7z from Export: the dataset, both Markdown files, and the training row.](images/export-archive.png)
 
 The **▾** next to Export:
 
@@ -74,7 +78,7 @@ A reply counts when the bubble text matches the saved message. A status line abo
 
 ## What 3.1.0 already did
 
-Markdown with a table of contents, YAML front matter, and a link back to the thread. JSON. The outline, including regex search ([regex.md](regex.md)). Code blocks, tables, and list newlines. Filename tags. Those are unchanged. The screenshots in `images/` are from that release and show the old two-button bar.
+Markdown with a table of contents, YAML front matter, and a link back to the thread. JSON. The outline, including regex search ([regex.md](regex.md)). Code blocks, tables, and list newlines. Filename tags. Those are unchanged. `images/` still has the 3.1.0 shots of each site and of the outline. The two pictures above are the current bar and the current 7z.
 
 ## Credits
 
