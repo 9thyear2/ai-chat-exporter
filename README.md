@@ -1,188 +1,81 @@
-# ChatGPT-Claude-Copilot-Gemini-Grok AI Chat Exporter by RevivalStack (v3.1.0)
+# AI Chat Exporter
 
-[![Support via Wise](https://img.shields.io/badge/Support-Wise-brightgreen?style=for-the-badge&logo=wise&logoColor=green)](https://wise.com/pay/me/michaelm400)
-[![Donate via PayPal](https://img.shields.io/badge/Donate-PayPal-blue?style=for-the-badge&logo=paypal&logoColor=white)](https://paypal.me/micmejia13)
+A Tampermonkey script that saves a chat from the site you already have open. **Export** packs a Markdown record and a training set into one 7z. Nothing is uploaded. The browser writes the file to your machine.
 
-**ChatGPT-Claude-Copilot-Gemini-Grok AI Chat Exporter** is a Tampermonkey user script that allows you to export your conversations from **ChatGPT**, **Claude**, **Copilot**, **Google Gemini**, and **Grok** with rich Markdown formatting, a Table of Contents (TOC), YAML metadata, and more.
+This is a fork of [RevivalStack's exporter](https://github.com/revivalstack/ai-chat-exporter) (Mic Mejia). The Greasy Fork listing is still the 3.1.0 release. This repository is the full-thread build, currently **3.3.68**. Upstream tracking lives in [revivalstack/ai-chat-exporter#22](https://github.com/revivalstack/ai-chat-exporter/issues/22).
 
-![ChatGPT-Claude-Copilot-Gemini AI Chat Exporter](images/chatgpt-gemini-ai-exporter.png)
+## Install
 
-## What's New in v3.1.0?
+1. Install [Tampermonkey](https://www.tampermonkey.net/) ([Chrome](https://chrome.google.com/webstore/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo), [Firefox](https://addons.mozilla.org/firefox/addon/tampermonkey), [Edge](https://microsoftedge.microsoft.com/addons/detail/tampermonkey/iikmkjmpaadaobahmlepeloendndfphd)).
+2. Install the script from this repository:
 
-- **Full Grok Support**: Official integration for `grok.com` with optimized message detection and clean code block formatting.
-- **Fixes & Formatting**: Resolved scroll into view issues on **Copilot**, and added support for **Subscript** and **Superscript** tags.
+   [ai-chat-exporter-full-thread.user.js](https://github.com/9thyear2/ai-chat-exporter/raw/refs/heads/main/ai-chat-exporter-full-thread.user.js)
 
-### 📂 Sample Exports
-You can find a collection of real-world export examples in the [/sample-exports](https://github.com/revivalstack/ai-chat-exporter/tree/main/sample-exports) directory. This folder contains both **Markdown (.md)** and **JSON (.json)** files generated directly by the script (v3.1.0) from ChatGPT, Claude, Copilot, Gemini and Grok. These samples demonstrate the script's ability to handle complex formatting, including multi-language code blocks, tables, LaTeX-style grounding/citations, and Astro Starlight-compatible YAML metadata.
+The script does not set an update URL. If Tampermonkey is pointed at the Greasy Fork release, it will replace this build with 3.1.0.
 
----
+Open a chat. A bar sits at the bottom right: **Export**, **↓ JSON**, **⚙️**, and **Debug**.
 
-## What's New in v3.0.0?
+## Sites
 
-- **Critical Platform Fixes**: Major updates to DOM selectors to restore broken exports across platforms. Updated **ChatGPT** for its new conversational layout, adapted **Claude** to target new message containers (and automatically strip the "- Claude" title suffix), and migrated **Copilot** support to the new `www.copilot.com` domain with updated Tailwind wrappers.
-- **Custom UI Positioning**: Use the Tampermonkey menu to set your preferred Horizontal (Right) and Vertical (Bottom) offsets for the export controls. This is particularly useful for smaller screens or avoiding overlaps with native site UI.
-- **Auto-Scroll Toggle**: Added an interactive status badge for Gemini's auto-scroll feature. You can now easily toggle the auto-scroll behavior ON or OFF using `Alt + A`.
-- **Keyboard Shortcuts**: Quickly export chats using `Alt + M` (Markdown) or `Alt + J` (JSON). Smart detection prevents triggers while you are typing.
-- **Configurable Title Prefixes**: Added a "Set Gemini Chat Title Prefix" menu command. This allows the exporter to automatically strip custom status marks (like "✓") from filenames. This ensures seamless integration with the [Gemini Title Prefix companion script](https://github.com/revivalstack/ai-chat-exporter/blob/main/tools/set-gemini-chat-title-prefix.user.js), which is useful for automatic prepending of checkmarks on Gemini chat titles.
-- **Enhanced Metadata & Extraction**: YAML titles are now safely quoted and tags are sanitized for `starlight-tags` compatibility—perfect for users using [Astro Starlight](https://starlight.astro.build/) to host or view their exported Markdown collection. Gemini title extraction also now includes a top-bar fallback.
-- **Stability & Cleanup**: Added `@noframes` to prevent duplicate UI elements in iframes and deleted deprecated UI functions (`getTargetContentWidth`, `showAlert`) for a leaner codebase.
+| Site | Notes |
+|---|---|
+| ChatGPT | `chatgpt.com` |
+| Claude | Thought steps on the page are kept. A tool call is stored with its arguments, and with the result when Claude sent one. |
+| Copilot | `www.copilot.com` |
+| Gemini | `Alt+A` still toggles the old auto-scroll. |
+| Grok | The script does not move the page. You scroll. See below. |
+| Kimi | `kimi.ai` |
+| Brave Ask | The share link only lasts about 7 days. |
+| Open WebUI | localhost, loopback, `*.local`, `*.home`, `*.lan`, `*.internal`, and private LAN addresses. For any other host, add a `@match` line. |
 
-## What's New in v2.7.0?
+## Export
 
-This version focuses on enhancing cross-platform compatibility and providing a more consistent user experience.
+**Export** writes one 7z:
 
-- **Copilot Support**: Full support for exporting chats from Microsoft Copilot.
-- **Consistent UI Theme**: The chat outline UI now consistently displays in a light theme, regardless of the host website's system theme. This ensures the search box and scrollbar are always visible and legible.
-- **Improved JSON Export**: The JSON output now mirrors the Markdown export, with AI messages converted to Markdown and a more structured format, providing a consistent data model for programmatic use.
+| File | What it is |
+|---|---|
+| `name.md` | The chat, without the thought trace. |
+| `name.thoughts.md` | The same chat, with the trace under **Thoughts**. |
+| `name.dataset.json` | Neutral messages: `content`, `thinking`, and `toolCalls`. Schema 3. |
+| `name.train.jsonl` | Those messages expanded into turns, plus both prompt templates. |
+| attached files | Included when the page still has the bytes, unless you unchecked them. |
 
-## What's New in v2.6.0?
+The **▾** next to Export:
 
-This version introduces support for the Claude platform and includes several refinements.
+- **Export MD** downloads the two Markdown files and skips the training files.
+- **Export MD (without thoughts)** downloads only `name.md`.
 
-- **Claude Support**: Full support for exporting chats from Claude.
-- **Robust Code Block Handling**: A specialized `turndownService` rule has been implemented to correctly handle and format Claude's unique code block structure, ensuring the language label is properly included in the Markdown output.
-- **Code Refactoring**: The code has been refactored for improved readability and maintainability.
+**↓ JSON** is the structured dump, not the training set.
 
-## What's New in v2.5.0?
+`Alt+M` is the 7z. `Alt+J` is JSON. Neither fires while a text field is focused.
 
-This version introduces significant enhancements focused on customization, output quality, and UI polish.
+The outline panel lists each question. Uncheck a file there to leave it out of the archive. An older `dataset.json` or training 7z of the same chat can be added back; questions are the match, not the answers. The ⚙️ button still sets the filename. Placeholders are `{platform}`, `{title}`, `{timestamp}`, `{timestampLocal}`, `{tags}`, `{tag1}` through `{tag9}`, and `{exporter}`. A `#tag` in the title becomes a tag. A numeric tag such as `#250731` is left alone.
 
-- **Customizable Filename Format**: A new "⚙️ Settings" button allows you to configure your preferred filename format using a variety of placeholders:
-  - `{platform}`: The platform name (e.g., `chatgpt` or `gemini`).
-  - `{title}`: The cleaned chat title.
-  - `{timestamp}`: The ISO 8601 timestamp (UTC).
-  - `{timestampLocal}`: The local timestamp with timezone offset.
-  - `{tags}`: A hyphen-separated list of all tags found in the title.
-  - `{tag1}` through `{tag9}`: Individual tags for more granular control.
-    ![Settings: Filename Format](images/chatgpt-gemini-ai-exporter-settings-filename-format.png)
-- **Intelligent Title & Tag Parsing**: The script now automatically extracts tags (e.g., `#project-name`) from chat titles and cleans the title, while intelligently ignoring numeric tags (e.g., `#250731`) that are often used as dates. For example, you can name your chat as `#project #250731 #teamA Review of AI technologies`. This will produce a title `Review of AI technologies` and tags `[project, teamA]`.
-- **Improved Gemini Chat Loading**: The exporter automatically scrolls to the top to load older Gemini chat messages. **Tip:** In cases where the automated scroll doesn't start, you can manually trigger it by clicking the first message in the chat outline.
+## Training files
 
-  ![v2.5.0 Changes](images/chatgpt-gemini-ai-exporter-v2.5.0.png)
+`dataset.json` is not tied to one model. `thinking` is the trace. `toolCalls` is the list of calls the page recorded: name, arguments, and `result` only when that site sent the return value back. A read or a shell command often has arguments and no stdout, because the page never put the stdout in the conversation.
 
----
+`train.jsonl` carries two templates so the tags can be chosen when you train:
 
-## Features
+- **qwen** uses `<|im_start|>`, `<think>`, and `<tool_call><function=…><parameter=…>`.
+- **inkling** uses `<|message_user|>`, `<|message_model|>`, `<|message_tool|>`, `<|content_thinking|>`, and `<|content_xml|>`.
 
-- **Cross-Platform Support**: Export conversations seamlessly from **ChatGPT**, **Claude**, **Copilot**, **Google Gemini**, and **Grok**.
-- **Markdown Conversion**: Converts your chat conversation into a properly and elegantly formatted Markdown, ensuring accurate rendering of text, code blocks, tables, and especially **correct newlines within list items**.
-  - **Table of Contents (TOC)**: Automatically generates a TOC linking to each message pair (user question + AI response) within the Markdown export.
-  - **Back to Top**: Allows quick navigation through a "Back to Top" link after each AI response in the Markdown export.
-  - **YAML Front Matter**: Includes comprehensive metadata like title, tags, author, message count, exporter version, date, and the original chat thread URL.
-- **JSON Export**: Option to export conversations as a structured JSON file, including message IDs, authors, and content.
-- **Export Button**: A floating "Export Chat" button for easy downloading of the conversation as a `.md` or `.json` file.
-- **Floating Chat Outline with Selective Export**: A new, collapsible floating panel that provides an outline of all questions and responses in the conversation. This allows for:
+A call with a result becomes an assistant turn, a tool turn, then the rest of the answer. A call with no result stays on the assistant turn.
 
-  - **Easy Viewing & Navigation**: Quickly jump to any part of the conversation.
-  - **Selective Export**: Visually select specific messages or sections to include in your Markdown or JSON export, giving you granular control over the output.
-  - **Integrated Search**: Search for specific text or regular expressions (Regex) within user queries and AI responses. This significantly enhances navigation and selective export for long conversations. For a detailed guide on using regex, refer to the [Regex Search Guide](regex.md).
+## Grok
 
-    ![chat outline](images/chatgpt-gemini-ai-exporter-chat-outline.png)
+Long threads are virtualized. A reply that is not on screen is not counted yet. The badge reads **scroll to match**, then **scroll to match 12/64**, then **matched**. Scroll the chat yourself. The page is not jumped.
 
-- **Turndown Integration**: Safely converts HTML content into Markdown using a customized [Turndown](https://github.com/mixmark-io/turndown) service.
-- **Local Time Formatting**: Includes the exact local time when the conversation was exported.
+A reply counts when the bubble text matches the saved message. A status line above the answer, a `<file>` chip the page does not paint, and a `Text` label on a fence with no language are not treated as a mismatch. The script reads both the old `.response-content-markdown` node and the current `[data-response-markdown]` node.
 
----
+## Debug
 
-## Installation
+**Debug** saves a 7z of the page, the console, storage, and response bodies, capped. Tokens are masked. Streams are left unread. **Raw debug** (the **▾** on that button) keeps cookies and tokens as they are. Use the masked archive unless you mean to share the raw one.
 
-### via Tampermonkey
+## What 3.1.0 already did
 
-1.  Install **Tampermonkey** from the [official website](https://www.tampermonkey.net/).
+Markdown with a table of contents, YAML front matter, and a link back to the thread. JSON. The outline, including regex search ([regex.md](regex.md)). Code blocks, tables, and list newlines. Filename tags. Those are unchanged. The screenshots in `images/` are from that release and show the old two-button bar.
 
-    - [Chrome](https://chrome.google.com/webstore/detail/tampermonkey/dhdgffkkebhmkfjojejmpbldmpobfkfo)
-    - [Firefox](https://addons.mozilla.org/firefox/addon/tampermonkey)
-    - [Edge](https://microsoftedge.microsoft.com/addons/detail/tampermonkey/iikmkjmpaadaobahmlepeloendndfphd)
+## Credits
 
-2.  Create a new script in Tampermonkey and paste the code from this repository, or click below to install directly:
-
-    [Install UserScript (ai-chat-exporter.user.js)](https://github.com/9thyear2/ai-chat-exporter/raw/refs/heads/main/ai-chat-exporter-full-thread.user.js)
-
-3.  Navigate to any ChatGPT, Claude, Copilot, or Google Gemini conversation page.
-4.  A floating "⬇ Export MD" and "⬇ JSON" button will appear at the bottom right of the page.
-5.  Click the desired button to download your conversation.
-
----
-
-## Export Format
-
-The Markdown export includes:
-
-1.  **YAML Front Matter** with chat metadata.
-2.  **Table of Contents** linking to each user question and AI response pair.
-3.  **Markdown Content** of the conversation, including formatted messages, code blocks, and links.
-
-[Sample Export](sample.md):
-
-```yaml
----
-title: Chat with ChatGPT
-tags: [testchat, docs]
-author: chatgpt
-count: 3
-exporter: 2.5.0
-date: 2025-07-31T17-47-00+0800
-url: https://chatgpt.com/c/...
----
-# Chat with ChatGPT
-
-## Table of Contents
-
-- [1: How does GPT-4 work?](#chat-1)
-- [2: Can GPT-4 answer any question?](#chat-2)
-- [3: what's your chatgpt version](#chat-3)
-
-### chat-1
-
-> How does GPT-4 work?
-
-###### AI said:
-
-GPT-4 works by using a transformer-based architecture that processes and generates text based on large datasets.
-
-### chat-2
-
-> Can GPT-4 answer any question?
-
-###### AI said:
-
-GPT-4 can answer a variety of questions, though it may not always provide perfect responses.
-
-### chat-3
-
-> what's your chatgpt version
-
-###### AI said:
-
-You're currently chatting with **AI using GPT-4o**, which is the latest and most advanced model as of June 2025.
-
-...
-```
-
----
-
-## ☕ Support the Project
-
-If **ai-chat-exporter** has saved you time or helped organize your AI workflows, consider supporting its continued development!
-
-| Platform | Link |
-| :--- | :--- |
-| **Buy me a coffee (via Wise)** | [**Support on Wise**](https://wise.com/pay/me/michaelm400) |
-| **Donate via PayPal** | [**Support on PayPal**](https://paypal.me/micmejia13) |
-
----
-
-
-## License
-
-MIT License. See [LICENSE](https://github.com/revivalstack/ai-chat-exporter/blob/main/LICENSE) for more information.
-
-## Author
-
-[**Mic Mejia**](https://github.com/micmejia)
-
-_This was created with the assistance of chatgpt and google gemini._
-
----
-
-For issues or suggestions, please create an issue or submit a pull request on [GitHub](https://github.com/revivalstack/ai-chat-exporter).
+Original script by [Mic Mejia](https://github.com/micmejia), MIT. This fork is [9thyear2/ai-chat-exporter](https://github.com/9thyear2/ai-chat-exporter).
