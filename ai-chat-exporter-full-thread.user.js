@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.68
+// @version      3.3.69
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.68";
+  const EXPORTER_VERSION = "3.3.69";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -5537,84 +5537,85 @@ async function exporterRead7z(bytes) {
       const bubbleFold = foldedBubble.folded;
       if (!bubbleFold || bubbleFold.length < 8 || !savedFold) return null;
 
-      let headIndex = -1;
-      let bubbleStart = 0;
+      const cutAt = (headIndex, bubbleStart) => {
+        // The bubble starts where the saved answer starts. Keep that
+        // markdown. A shorter render must not replace it, and a status
+        // line jammed on the front does not start at 0.
+        if (headIndex === 0) return 0;
+
+        const tailLength = Math.min(48, bubbleFold.length - bubbleStart);
+        const bubbleTail = bubbleFold.slice(-tailLength);
+        const tailIndex = savedFold.lastIndexOf(bubbleTail);
+        if (tailIndex < 0 || tailIndex < headIndex) return null;
+        const tailEnd = tailIndex + tailLength;
+        if (tailEnd < savedFold.length - 16) {
+          const remainder = savedFold.slice(tailEnd);
+          const stoppedInsideToken = tailEnd > 0 && savedFold.charAt(tailEnd - 1) !== " ";
+          const remainderIsOneToken = remainder.indexOf(" ") === -1;
+          // The page shortens a long link. The hidden part is the rest of that
+          // one token, not another sentence the bubble failed to paint.
+          if (!stoppedInsideToken || !remainderIsOneToken) return null;
+        }
+        const savedSpan = tailEnd - headIndex;
+        const bubbleSpan = bubbleFold.length - bubbleStart;
+        if (savedSpan > bubbleSpan * 1.45 + 120) return null;
+        if (bubbleSpan > savedSpan * 1.45 + 120) return null;
+        let cutIndex = foldedSaved.idxs[headIndex];
+        if (
+          typeof cutIndex !== "number" ||
+          cutIndex < 0 ||
+          cutIndex > savedText.length
+        ) {
+          return null;
+        }
+        // A folded link keeps the label only, so the cut lands on the label.
+        // Step back to the '[' or the slice is a broken link and will not match.
+        const linkStart = savedText.lastIndexOf("[", cutIndex);
+        if (linkStart >= 0 && linkStart < cutIndex) {
+          const link = /^\[[^\]]+\]\([^)]*\)/.exec(savedText.slice(linkStart));
+          if (link && cutIndex < linkStart + link[0].length) cutIndex = linkStart;
+        }
+        while (cutIndex > 0 && "`*_#>|".indexOf(savedText.charAt(cutIndex - 1)) !== -1) {
+          cutIndex -= 1;
+        }
+        const prefix = savedText.slice(0, cutIndex);
+        // Several short status paragraphs can sit above the answer the page
+        // shows. A long stretch of the real answer must not be cut off.
+        if (/[\r\n]/.test(prefix)) {
+          const statusParagraphs = prefix
+            .split(/\n{2,}/)
+            .map((paragraph) => paragraph.trim())
+            .filter((paragraph) => paragraph.length > 0);
+          const shortStatus =
+            statusParagraphs.length > 0 &&
+            statusParagraphs.length <= 12 &&
+            statusParagraphs.every((paragraph) => paragraph.length <= 420);
+          if (!shortStatus) return null;
+        }
+        if (cutIndex > 0 && /[A-Za-z0-9]/.test(savedText.charAt(cutIndex - 1))) {
+          return null;
+        }
+        return cutIndex;
+      };
+
       const chromeLimit = Math.min(480, Math.max(0, bubbleFold.length - 8));
       for (let probeFrom = 0; probeFrom <= chromeLimit; ) {
         const headLength = Math.min(48, bubbleFold.length - probeFrom);
         if (headLength < 8) break;
-        const foundAt = savedFold.indexOf(
-          bubbleFold.slice(probeFrom, probeFrom + headLength)
-        );
-        if (foundAt >= 0) {
-          headIndex = foundAt;
-          bubbleStart = probeFrom;
-          break;
+        const needle = bubbleFold.slice(probeFrom, probeFrom + headLength);
+        let searchFrom = 0;
+        while (searchFrom < savedFold.length) {
+          const foundAt = savedFold.indexOf(needle, searchFrom);
+          if (foundAt < 0) break;
+          const cutIndex = cutAt(foundAt, probeFrom);
+          if (typeof cutIndex === "number") return cutIndex;
+          searchFrom = foundAt + 1;
         }
         const nextSpace = bubbleFold.indexOf(" ", probeFrom + 1);
         if (nextSpace < 0) break;
         probeFrom = nextSpace + 1;
       }
-      if (headIndex < 0) return null;
-
-      // The bubble starts where the saved answer starts. Keep that
-      // markdown. A shorter render must not replace it, and a status
-      // line jammed on the front does not start at 0.
-      if (headIndex === 0) return 0;
-
-      const tailLength = Math.min(48, bubbleFold.length - bubbleStart);
-      const bubbleTail = bubbleFold.slice(-tailLength);
-      const tailIndex = savedFold.lastIndexOf(bubbleTail);
-      if (tailIndex < 0 || tailIndex < headIndex) return null;
-      const tailEnd = tailIndex + tailLength;
-      if (tailEnd < savedFold.length - 16) {
-        const remainder = savedFold.slice(tailEnd);
-        const stoppedInsideToken = tailEnd > 0 && savedFold.charAt(tailEnd - 1) !== " ";
-        const remainderIsOneToken = remainder.indexOf(" ") === -1;
-        // The page shortens a long link. The hidden part is the rest of that
-        // one token, not another sentence the bubble failed to paint.
-        if (!stoppedInsideToken || !remainderIsOneToken) return null;
-      }
-      const savedSpan = tailEnd - headIndex;
-      const bubbleSpan = bubbleFold.length - bubbleStart;
-      if (savedSpan > bubbleSpan * 1.45 + 120) return null;
-      if (bubbleSpan > savedSpan * 1.45 + 120) return null;
-      let cutIndex = foldedSaved.idxs[headIndex];
-      if (
-        typeof cutIndex !== "number" ||
-        cutIndex < 0 ||
-        cutIndex > savedText.length
-      ) {
-        return null;
-      }
-      // A folded link keeps the label only, so the cut lands on the label.
-      // Step back to the '[' or the slice is a broken link and will not match.
-      const linkStart = savedText.lastIndexOf("[", cutIndex);
-      if (linkStart >= 0 && linkStart < cutIndex) {
-        const link = /^\[[^\]]+\]\([^)]*\)/.exec(savedText.slice(linkStart));
-        if (link && cutIndex < linkStart + link[0].length) cutIndex = linkStart;
-      }
-      while (cutIndex > 0 && "`*_#>|".indexOf(savedText.charAt(cutIndex - 1)) !== -1) {
-        cutIndex -= 1;
-      }
-      const prefix = savedText.slice(0, cutIndex);
-      // Several short status paragraphs can sit above the answer the page
-      // shows. A long stretch of the real answer must not be cut off.
-      if (/[\r\n]/.test(prefix)) {
-        const statusParagraphs = prefix
-          .split(/\n{2,}/)
-          .map((paragraph) => paragraph.trim())
-          .filter((paragraph) => paragraph.length > 0);
-        const shortStatus =
-          statusParagraphs.length > 0 &&
-          statusParagraphs.length <= 12 &&
-          statusParagraphs.every((paragraph) => paragraph.length <= 420);
-        if (!shortStatus) return null;
-      }
-      if (cutIndex > 0 && /[A-Za-z0-9]/.test(savedText.charAt(cutIndex - 1))) {
-        return null;
-      }
-      return cutIndex;
+      return null;
     },
 
     // A bubble often starts after a fence line, because the fence is not
