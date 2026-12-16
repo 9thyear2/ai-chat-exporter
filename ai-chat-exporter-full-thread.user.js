@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.69
+// @version      3.3.70
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.69";
+  const EXPORTER_VERSION = "3.3.70";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -844,40 +844,56 @@
     const report = (loaded) => {
       if (onProgress) onProgress(loaded, total || loaded);
     };
-    if (typeof file.stream !== "function") {
-      report(0);
-      const buffer = await file.arrayBuffer();
-      if (uploadSkipCurrent) return null;
-      report(buffer.byteLength);
-      return new Uint8Array(buffer);
-    }
-    const reader = file.stream().getReader();
-    const chunks = [];
-    let loaded = 0;
     report(0);
-    while (true) {
-      if (uploadSkipCurrent) {
-        try { await reader.cancel(); } catch (error) { /* The caller treats this as excluded. */ }
-        return null;
+    if (uploadSkipCurrent) return null;
+    const fromBuffer = async () => {
+      if (typeof file.arrayBuffer === "function") return file.arrayBuffer();
+      if (typeof FileReader === "undefined") return null;
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error || new Error("read-failed"));
+        reader.readAsArrayBuffer(file);
+      });
+    };
+    let buffer = null;
+    try {
+      buffer = await fromBuffer();
+    } catch (error) {
+      buffer = null;
+    }
+    if (!buffer && typeof file.stream === "function") {
+      const reader = file.stream().getReader();
+      const chunks = [];
+      let loaded = 0;
+      while (true) {
+        if (uploadSkipCurrent) {
+          try { await reader.cancel(); } catch (error) { /* The caller treats this as excluded. */ }
+          return null;
+        }
+        const next = await reader.read();
+        if (next.done) break;
+        chunks.push(next.value);
+        loaded += next.value.byteLength;
+        report(loaded);
       }
-      const next = await reader.read();
-      if (next.done) break;
-      chunks.push(next.value);
-      loaded += next.value.byteLength;
-      report(loaded);
+      const bytes = new Uint8Array(loaded);
+      let offset = 0;
+      for (let index = 0; index < chunks.length; index++) {
+        bytes.set(chunks[index], offset);
+        offset += chunks[index].byteLength;
+      }
+      return bytes;
     }
-    const bytes = new Uint8Array(loaded);
-    let offset = 0;
-    for (let index = 0; index < chunks.length; index++) {
-      bytes.set(chunks[index], offset);
-      offset += chunks[index].byteLength;
-    }
+    if (uploadSkipCurrent) return null;
+    if (!buffer) throw new Error("read-failed");
+    const bytes = new Uint8Array(buffer);
+    report(bytes.byteLength);
     return bytes;
   }
 
   function rememberUploadFile(file) {
-    if (!file || typeof file.name !== "string") return;
-    if (typeof file.arrayBuffer !== "function" && typeof file.stream !== "function") return;
+    if (!file || typeof file.name !== "string" || !file.name) return;
     const key = uploadKey(file.name, file.size, file.lastModified || 0);
     if (uploadStore.has(key)) {
       const existing = uploadStore.get(key);
@@ -992,15 +1008,27 @@
       return record;
     }
     record.reading = (async () => {
+      let timer = null;
       try {
-        const bytes = await readFileChunks(file, (loaded, total) => {
-          const event = { name: record.name, loaded: loaded, total: total };
-          noteUploadRead(event);
-          if (uploadReadListener) uploadReadListener(event);
-        });
+        const bytes = await Promise.race([
+          readFileChunks(file, (loaded, total) => {
+            const event = { name: record.name, loaded: loaded, total: total };
+            noteUploadRead(event);
+            if (uploadReadListener) uploadReadListener(event);
+          }),
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(null), 120000);
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
         record.file = null;
-        if (!bytes) {
+        if (uploadSkipCurrent) {
           record.reason = "excluded";
+          record.bytes = null;
+          return record;
+        }
+        if (!bytes) {
+          record.reason = "read-timeout";
           record.bytes = null;
           return record;
         }
@@ -1009,6 +1037,7 @@
         await writeUploadFile(record);
         return record;
       } catch (error) {
+        if (timer) clearTimeout(timer);
         record.reason = "read-failed";
         record.bytes = null;
         record.file = null;
@@ -1077,7 +1106,7 @@
       if (record.reason === "excluded") fallback = fallback || "excluded";
       else if (record.reason === "too-large") fallback = fallback || "too-large";
       else if (record.reason === "read-failed" || record.reason === "read-timeout") fallback = fallback || record.reason;
-      else if (record.ready) fallback = fallback || "reading";
+      else if (record.file || record.reading || record.ready) fallback = fallback || "reading";
     }
     if (fallback) return fallback;
     return sawOtherSize ? "wrong-size" : "missing";
@@ -1364,24 +1393,24 @@
       scanButton.onclick = () => folderInput.click();
       uploadInput.onchange = () => {
         const files = Array.from(uploadInput.files || []);
-        uploadInput.value = "";
         if (!files.length) return;
         uploadButton.disabled = true;
         scanButton.disabled = true;
         consider(files, "").finally(() => {
+          uploadInput.value = "";
           uploadButton.disabled = false;
           scanButton.disabled = false;
         });
       };
       folderInput.onchange = () => {
         const files = Array.from(folderInput.files || []);
-        folderInput.value = "";
         if (!files.length) return;
         const relative = files[0].webkitRelativePath || "";
         const folderName = relative.split("/")[0] || "folder";
         uploadButton.disabled = true;
         scanButton.disabled = true;
         consider(files, folderName).finally(() => {
+          folderInput.value = "";
           uploadButton.disabled = false;
           scanButton.disabled = false;
         });
@@ -1403,9 +1432,7 @@
         debugButton.disabled = true;
         debugButton.textContent = "Saving…";
         scanStatus.textContent = "Saving the debug file…";
-        try {
-          const held = [];
-          uploadStore.forEach((record) => held.push(record));
+        heldUploadRecords().then((held) => {
           const payload = {
             at: new Date().toISOString(),
             wants: wants.map((wanted) => ({
@@ -1414,6 +1441,12 @@
               size: wanted.size || 0,
               mediaType: wanted.mediaType || "",
               status: uploadHoldStatus(held, wanted),
+            })),
+            held: held.map((record) => ({
+              name: record.name,
+              size: record.size || 0,
+              bytes: record.bytes ? record.bytes.byteLength : 0,
+              reason: record.reason || "",
             })),
             scans: scanLog,
           };
@@ -1426,14 +1459,15 @@
           );
           debugButton.textContent = "Saved";
           scanStatus.textContent = "Saved " + name;
-        } catch (error) {
+        }).catch((error) => {
           debugButton.textContent = "Failed";
           scanStatus.textContent = "Debug failed: " + error;
-        }
-        setTimeout(() => {
-          debugButton.disabled = false;
-          debugButton.textContent = previous;
-        }, 2000);
+        }).finally(() => {
+          setTimeout(() => {
+            debugButton.disabled = false;
+            debugButton.textContent = previous;
+          }, 2000);
+        });
       };
 
       actions.appendChild(uploadButton);
