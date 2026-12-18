@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.71
+// @version      3.3.72
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.71";
+  const EXPORTER_VERSION = "3.3.72";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -9335,7 +9335,17 @@ async function exporterRead7z(bytes) {
         backgroundColor: "#ffffff",
         padding: "6px 10px",
         border: "1px solid #ddd",
+        flexDirection: "column",
+        alignItems: "stretch",
+        gap: "6px",
+        width: "max-content",
+        cursor: "default",
       });
+
+      const statusRow = document.createElement("div");
+      statusRow.style.cssText = "display:flex;align-items:center;gap:8px;";
+      const actionRow = document.createElement("div");
+      actionRow.style.cssText = "display:flex;align-items:center;gap:6px;";
 
       // --- 1. Auto Scroll Status Badge (Only for Gemini) ---
       if (CURRENT_PLATFORM === GEMINI) {
@@ -9362,7 +9372,7 @@ async function exporterRead7z(bytes) {
           userSelect: "none",
           whiteSpace: "nowrap",
         });
-        container.appendChild(scrollStatus);
+        statusRow.appendChild(scrollStatus);
       }
 
       if (CURRENT_PLATFORM === GROK) {
@@ -9384,7 +9394,7 @@ async function exporterRead7z(bytes) {
           userSelect: "none",
           whiteSpace: "nowrap",
         });
-        container.appendChild(matchStatus);
+        statusRow.appendChild(matchStatus);
       }
 
       // --- 2. Drag handle. The outline is in the same frame, so it moves too. ---
@@ -9401,7 +9411,7 @@ async function exporterRead7z(bytes) {
       });
       dragHandle.addEventListener("click", (event) => event.preventDefault());
       UIManager.attachChromeDrag(dragHandle);
-      container.appendChild(dragHandle);
+      statusRow.insertBefore(dragHandle, statusRow.firstChild);
 
       // --- 3. Markdown Button ---
       const exportWrap = document.createElement("span");
@@ -9509,7 +9519,7 @@ async function exporterRead7z(bytes) {
       exportWrap.appendChild(markdownButton);
       exportWrap.appendChild(exportMenuButton);
       exportWrap.appendChild(exportMenu);
-      container.appendChild(exportWrap);
+      actionRow.appendChild(exportWrap);
 
       // --- 4. JSON Button ---
       const jsonButton = document.createElement("button");
@@ -9518,10 +9528,10 @@ async function exporterRead7z(bytes) {
       jsonButton.title = `${EXPORT_BUTTON_TITLE_PREFIX}: Export to JSON`;
       Utils.applyStyles(jsonButton, {
         ...BUTTON_BASE_PROPS,
-        ...BUTTON_SPACING_PROPS,
+        marginLeft: "0",
       });
       jsonButton.onclick = () => ChatExporter.initiateExport("json");
-      container.appendChild(jsonButton);
+      actionRow.appendChild(jsonButton);
 
       const filesButton = document.createElement("button");
       filesButton.id = "export-files-btn";
@@ -9529,10 +9539,10 @@ async function exporterRead7z(bytes) {
       filesButton.title = "Choose which copy of a file is exported, leave one out, or replace it.";
       Utils.applyStyles(filesButton, {
         ...BUTTON_BASE_PROPS,
-        ...BUTTON_SPACING_PROPS,
+        marginLeft: "0",
       });
       filesButton.addEventListener("click", () => ChatExporter.reviewFiles());
-      container.appendChild(filesButton);
+      actionRow.appendChild(filesButton);
 
       // --- 5. Settings Button ---
       const settingsButton = document.createElement("button");
@@ -9541,7 +9551,7 @@ async function exporterRead7z(bytes) {
       settingsButton.title = `${EXPORT_BUTTON_TITLE_PREFIX}: ⚙️ Settings: Configure Filename Format`;
       Utils.applyStyles(settingsButton, {
         ...BUTTON_BASE_PROPS,
-        ...BUTTON_SPACING_PROPS,
+        marginLeft: "0",
       });
       settingsButton.addEventListener("click", () => {
         const currentFormat = GM_getValue(
@@ -9573,7 +9583,7 @@ async function exporterRead7z(bytes) {
           alert("Filename format updated successfully!");
         }
       });
-      container.appendChild(settingsButton);
+      actionRow.appendChild(settingsButton);
 
       const debugWrap = document.createElement("span");
       debugWrap.id = "export-debug-wrap";
@@ -9581,7 +9591,7 @@ async function exporterRead7z(bytes) {
         position: "relative",
         display: "inline-flex",
         alignItems: "stretch",
-        marginLeft: "8px",
+        marginLeft: "0",
       });
 
       const debugButton = document.createElement("button");
@@ -9658,7 +9668,13 @@ async function exporterRead7z(bytes) {
       debugWrap.appendChild(debugButton);
       debugWrap.appendChild(debugMenuButton);
       debugWrap.appendChild(debugMenu);
-      container.appendChild(debugWrap);
+      actionRow.appendChild(debugWrap);
+      if (statusRow.childElementCount > 1) {
+        container.appendChild(statusRow);
+      } else if (dragHandle.parentElement === statusRow) {
+        actionRow.insertBefore(dragHandle, actionRow.firstChild);
+      }
+      container.appendChild(actionRow);
 
       if (CURRENT_PLATFORM === KIMI) {
         container.querySelectorAll("button").forEach((button) => {
