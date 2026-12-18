@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT / Claude / Copilot / Gemini / Grok / Open WebUI / Brave AI Chat Exporter by RevivalStack
 // @namespace    https://github.com/revivalstack/chatgpt-exporter
-// @version      3.3.70
+// @version      3.3.71
 // @description  Export your ChatGPT, Claude, Copilot, Gemini, Grok, Kimi, Brave Ask, or Open WebUI chat into Markdown or JSON. Debug saves a 7z of the page, console, storage, and capped response bodies. No scrolling.
 // @author       Mic Mejia (Refactored by Google Gemini)
 // @homepage     https://github.com/micmejia
@@ -735,7 +735,7 @@
   document.addEventListener("DOMContentLoaded", installPageNetworkLog, { once: true });
 
   // --- Global Constants ---
-  const EXPORTER_VERSION = "3.3.70";
+  const EXPORTER_VERSION = "3.3.71";
   const EXPORT_CONTAINER_ID = "export-controls-container";
   const OUTLINE_CONTAINER_ID = "export-outline-container"; // ID for the outline div
   const DOM_READY_TIMEOUT = 1000;
@@ -893,7 +893,7 @@
   }
 
   function rememberUploadFile(file) {
-    if (!file || typeof file.name !== "string" || !file.name) return;
+    if (!file || typeof file.name !== "string" || !file.name) return null;
     const key = uploadKey(file.name, file.size, file.lastModified || 0);
     if (uploadStore.has(key)) {
       const existing = uploadStore.get(key);
@@ -902,7 +902,7 @@
         existing.reason = "";
         existing.ready = null;
       }
-      return;
+      return existing;
     }
     const record = {
       key: key,
@@ -916,6 +916,7 @@
       file: file,
     };
     uploadStore.set(key, record);
+    return record;
   }
 
   function rememberUploadList(fileList) {
@@ -1090,26 +1091,84 @@
   }
 
   const uploadExcludedWantKeys = new Set();
+  const uploadExcludedNames = new Set();
+  const uploadChosenKeys = new Map();
+
+  function copiesNamed(records, name) {
+    const base = fileBaseName(name);
+    const copies = [];
+    for (let index = 0; index < records.length; index++) {
+      const record = records[index];
+      if (record && fileBaseName(record.name) === base) copies.push(record);
+    }
+    return copies;
+  }
+
+  function copyUsable(record) {
+    if (!record) return false;
+    if (record.reason === "too-large" || record.reason === "read-failed" || record.reason === "read-timeout" || record.reason === "excluded") {
+      return false;
+    }
+    return !!(record.bytes || record.file || record.key);
+  }
+
+  function uploadNameExcluded(wanted) {
+    const base = fileBaseName(wanted && wanted.name);
+    return uploadExcludedNames.has(base) || uploadExcludedWantKeys.has(wantKey(wanted));
+  }
+
+  function preferredCopy(wanted, records) {
+    if (!wanted || uploadNameExcluded(wanted)) return null;
+    const copies = copiesNamed(records, wanted.name).filter(copyUsable);
+    const chosen = uploadChosenKeys.get(fileBaseName(wanted.name));
+    if (chosen) {
+      for (let index = 0; index < copies.length; index++) {
+        if (copies[index].key === chosen) return copies[index];
+      }
+    }
+    copies.sort((left, right) => (right.lastModified || 0) - (left.lastModified || 0));
+    return copies[0] || null;
+  }
+
+  function copyChoiceLabel(record) {
+    const size = record.size || (record.bytes && record.bytes.byteLength) || 0;
+    const when = record.lastModified
+      ? new Date(record.lastModified).toISOString().slice(0, 16).replace("T", " ")
+      : "saved";
+    return formatByteCount(size) + " · " + when;
+  }
+
+  function uploadCatalog() {
+    const byKey = new Map();
+    uploadStore.forEach((record) => {
+      if (record && record.key) byKey.set(record.key, record);
+    });
+    const indexEntries = readUploadIndex();
+    for (let index = 0; index < indexEntries.length; index++) {
+      const entry = indexEntries[index];
+      if (!entry || !entry.key || byKey.has(entry.key)) continue;
+      byKey.set(entry.key, {
+        key: entry.key,
+        name: entry.name,
+        size: entry.size || 0,
+        lastModified: entry.lastModified || 0,
+        mediaType: entry.mediaType || "",
+        bytes: null,
+        reason: entry.tooLarge ? "too-large" : "",
+      });
+    }
+    return Array.from(byKey.values());
+  }
 
   function uploadHoldStatus(held, wanted) {
-    if (wanted && uploadExcludedWantKeys.has(wantKey(wanted))) return "excluded";
-    let sawOtherSize = false;
-    let fallback = "";
-    for (let index = 0; index < held.length; index++) {
-      const record = held[index];
-      if (!record || fileBaseName(record.name) !== fileBaseName(wanted.name)) continue;
-      if (wanted.size && record.size && record.size !== wanted.size) {
-        sawOtherSize = true;
-        continue;
-      }
-      if (record.bytes) return "found";
-      if (record.reason === "excluded") fallback = fallback || "excluded";
-      else if (record.reason === "too-large") fallback = fallback || "too-large";
-      else if (record.reason === "read-failed" || record.reason === "read-timeout") fallback = fallback || record.reason;
-      else if (record.file || record.reading || record.ready) fallback = fallback || "reading";
+    if (uploadNameExcluded(wanted)) return "excluded";
+    const copies = copiesNamed(held, wanted && wanted.name);
+    if (copies.some(copyUsable)) return "found";
+    for (let index = 0; index < copies.length; index++) {
+      const reason = copies[index].reason;
+      if (reason === "too-large" || reason === "read-failed" || reason === "read-timeout") return reason;
     }
-    if (fallback) return fallback;
-    return sawOtherSize ? "wrong-size" : "missing";
+    return "missing";
   }
 
   function chatUploadWants(chatData) {
@@ -1140,6 +1199,8 @@
       const scanned = [];
       const scanLog = [];
       let paintGeneration = 0;
+      const savedExcluded = new Set(uploadExcludedNames);
+      const savedChosen = new Map(uploadChosenKeys);
       const overlay = document.createElement("div");
       overlay.id = "export-missing-files";
       overlay.style.cssText = [
@@ -1166,11 +1227,11 @@
       ].join(";");
 
       const title = document.createElement("div");
-      title.textContent = "Missing files";
+      title.textContent = "Files";
       title.style.cssText = "font-weight:700;font-size:16px;margin-bottom:8px;";
 
       const explanation = document.createElement("p");
-      explanation.textContent = "These files were named in the chat, but this browser does not have a copy. Upload them, or scan a folder. A scan reads that folder only, not folders inside it. A file is kept when the name matches. If the chat recorded a size, that has to match too. Uncheck a file to leave it out of the export. You can scan more than one folder.";
+      explanation.textContent = "These are the files named in the chat. A newer file with the same name replaces an older one, even when the size is different. Pick another copy, upload a replacement, or uncheck a file to leave it out. A scan reads that folder only, not folders inside it.";
       explanation.style.cssText = "margin:0 0 12px;line-height:1.4;";
 
       const list = document.createElement("div");
@@ -1250,7 +1311,7 @@
       const statusText = {
         found: "found",
         missing: "missing",
-        "wrong-size": "a file with this name has a different size",
+        "wrong-size": "a different size is saved",
         "too-large": "left out",
         excluded: "excluded",
         reading: "still reading",
@@ -1260,7 +1321,7 @@
 
       const paint = async () => {
         const generation = ++paintGeneration;
-        const held = await heldUploadRecords();
+        const held = uploadCatalog();
         excludeButton.disabled = true;
         finishUploadReadUi();
         if (generation !== paintGeneration) return;
@@ -1268,9 +1329,14 @@
         for (let index = 0; index < wants.length; index++) {
           const wanted = wants[index];
           const status = uploadHoldStatus(held, wanted);
-          const included = !uploadExcludedWantKeys.has(wantKey(wanted));
+          const included = !uploadNameExcluded(wanted);
+          const copies = copiesNamed(held, wanted.name).filter(copyUsable)
+            .sort((left, right) => (right.lastModified || 0) - (left.lastModified || 0));
+          const picked = preferredCopy(wanted, held);
           const row = document.createElement("div");
-          const sizeText = wanted.size ? wanted.size + " bytes" : "size not recorded";
+          const sizeText = picked
+            ? copyChoiceLabel(picked)
+            : (wanted.size ? formatByteCount(wanted.size) + " recorded" : "not saved");
           row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border-radius:6px;background:"
             + (!included ? "#f4f4f4" : status === "found" ? "#e8f5e9" : "#fff6e0") + ";";
           const include = document.createElement("input");
@@ -1285,13 +1351,31 @@
           mark.textContent = included ? statusText[status] : "excluded";
           mark.style.cssText = "white-space:nowrap;font-weight:700;";
           include.onchange = () => {
-            const key = wantKey(wanted);
-            if (include.checked) uploadExcludedWantKeys.delete(key);
-            else uploadExcludedWantKeys.add(key);
+            const base = fileBaseName(wanted.name);
+            if (include.checked) uploadExcludedNames.delete(base);
+            else uploadExcludedNames.add(base);
             paint();
           };
           row.appendChild(include);
           row.appendChild(name);
+          if (copies.length > 1) {
+            const select = document.createElement("select");
+            select.title = "Which copy goes into the export.";
+            select.style.cssText = "max-width:46%;font:12px sans-serif;";
+            for (let copyIndex = 0; copyIndex < copies.length; copyIndex++) {
+              const record = copies[copyIndex];
+              const option = document.createElement("option");
+              option.value = record.key;
+              option.textContent = copyChoiceLabel(record);
+              if (picked && record.key === picked.key) option.selected = true;
+              select.appendChild(option);
+            }
+            select.onchange = () => {
+              uploadChosenKeys.set(fileBaseName(wanted.name), select.value);
+              paint();
+            };
+            row.appendChild(select);
+          }
           row.appendChild(mark);
           list.appendChild(row);
         }
@@ -1353,13 +1437,13 @@
           const base = fileBaseName(file.webkitRelativePath || file.name);
           const named = wants.filter((wanted) => fileBaseName(wanted.name) === base);
           if (!named.length) continue;
-          const sized = named.filter((wanted) => !wanted.size || wanted.size === file.size);
-          if (!sized.length) {
-            sizeMismatch.push({ name: base, size: file.size || 0, wantedSize: named[0].size });
-            notes.push(base + " is " + file.size + " bytes. The chat recorded " + named[0].size + ".");
-            continue;
+          const recorded = named[0].size || 0;
+          if (recorded && recorded !== file.size) {
+            sizeMismatch.push({ name: base, size: file.size || 0, wantedSize: recorded });
+            notes.push(base + " is " + formatByteCount(file.size) + ". It replaces the " + formatByteCount(recorded) + " copy the chat recorded.");
           }
-          rememberUploadFile(file);
+          const record = rememberUploadFile(file);
+          if (record) uploadChosenKeys.set(base, record.key);
           kept.push({ name: base, path: file.webkitRelativePath || file.name, size: file.size || 0 });
         }
         if (folderName && scanned.indexOf(folderName) === -1) scanned.push(folderName);
@@ -1417,6 +1501,12 @@
       };
 
       const close = (proceed) => {
+        if (!proceed) {
+          uploadExcludedNames.clear();
+          savedExcluded.forEach((name) => uploadExcludedNames.add(name));
+          uploadChosenKeys.clear();
+          savedChosen.forEach((key, name) => uploadChosenKeys.set(name, key));
+        }
         uploadReadListener = null;
         document.removeEventListener("keydown", onKey);
         overlay.remove();
@@ -1432,21 +1522,27 @@
         debugButton.disabled = true;
         debugButton.textContent = "Saving…";
         scanStatus.textContent = "Saving the debug file…";
-        heldUploadRecords().then((held) => {
+        try {
+          const held = uploadCatalog();
           const payload = {
             at: new Date().toISOString(),
-            wants: wants.map((wanted) => ({
-              name: wanted.name,
-              base: fileBaseName(wanted.name),
-              size: wanted.size || 0,
-              mediaType: wanted.mediaType || "",
-              status: uploadHoldStatus(held, wanted),
-            })),
-            held: held.map((record) => ({
+            wants: wants.map((wanted) => {
+              const picked = preferredCopy(wanted, held);
+              return {
+                name: wanted.name,
+                base: fileBaseName(wanted.name),
+                size: wanted.size || 0,
+                mediaType: wanted.mediaType || "",
+                status: uploadHoldStatus(held, wanted),
+                chosen: picked ? { key: picked.key, size: picked.size || 0, lastModified: picked.lastModified || 0 } : null,
+              };
+            }),
+            held: held.filter((record) => wants.some((wanted) => fileBaseName(wanted.name) === fileBaseName(record.name))).map((record) => ({
               name: record.name,
               size: record.size || 0,
               bytes: record.bytes ? record.bytes.byteLength : 0,
               reason: record.reason || "",
+              key: record.key,
             })),
             scans: scanLog,
           };
@@ -1459,15 +1555,14 @@
           );
           debugButton.textContent = "Saved";
           scanStatus.textContent = "Saved " + name;
-        }).catch((error) => {
+        } catch (error) {
           debugButton.textContent = "Failed";
           scanStatus.textContent = "Debug failed: " + error;
-        }).finally(() => {
-          setTimeout(() => {
-            debugButton.disabled = false;
-            debugButton.textContent = previous;
-          }, 2000);
-        });
+        }
+        setTimeout(() => {
+          debugButton.disabled = false;
+          debugButton.textContent = previous;
+        }, 2000);
       };
 
       actions.appendChild(uploadButton);
@@ -7349,35 +7444,42 @@ async function exporterRead7z(bytes) {
       const markdown = ChatExporter.formatToMarkdown(chatData, turndownServiceInstance, false);
       const markdownWithThoughts = ChatExporter.formatToMarkdown(chatData, turndownServiceInstance, true);
       const model = chatData.author || CURRENT_PLATFORM;
-      const reportRead = (label, ratio) => (done, total, name) => {
-        UIManager.setExportStatus(
-          label + " " + done + "/" + total + " · " + name,
-          ratio
-        );
-      };
-      UIManager.setExportStatus("Reading saved files", 0.62);
-      const priorHeld = ChatExporter.priorHeldRecords();
-      const held = (await heldUploadRecords(reportRead("Reading saved files", 0.66))).concat(priorHeld);
       const wants = chatUploadWants(chatData);
-      const needsPrompt = wants.some((wanted) => {
-        const status = uploadHoldStatus(held, wanted);
-        return status === "missing" || status === "wrong-size" || status === "read-failed" || status === "read-timeout" || status === "reading";
-      });
+      const catalogFor = () => uploadCatalog().concat(ChatExporter.priorHeldRecords());
+      const needsPrompt = wants.some((wanted) => !uploadNameExcluded(wanted) && !preferredCopy(wanted, catalogFor()));
       if (needsPrompt) {
-        UIManager.setExportStatus("Waiting for missing files", null);
+        UIManager.setExportStatus("Waiting for files", null);
         const proceed = await promptForMissingUploads(wants);
         if (!proceed) return null;
-        UIManager.setExportStatus("Reading the files you added", 0.78);
       }
-      const ready = (await heldUploadRecords(reportRead("Reading the files you added", 0.82))).concat(priorHeld);
+      UIManager.setExportStatus("Reading the files you kept", 0.7);
+      const ready = [];
+      const seenKeys = new Set();
+      for (let index = 0; index < wants.length; index++) {
+        const picked = preferredCopy(wants[index], catalogFor());
+        if (!picked || seenKeys.has(picked.key)) continue;
+        seenKeys.add(picked.key);
+        UIManager.setExportStatus(
+          "Reading " + (index + 1) + "/" + wants.length + " · " + fileBaseName(picked.name),
+          0.7 + (0.12 * (index + 1)) / Math.max(wants.length, 1)
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        let record = uploadStore.get(picked.key) || picked;
+        if (!record.bytes && record.file) record = await readHeldRecord(record);
+        if (!record.bytes) {
+          const loaded = await readStoredUpload(record);
+          if (loaded && loaded.bytes) record = loaded;
+        }
+        if (record && record.bytes) ready.push(record);
+      }
       UIManager.setExportStatus("Pairing turns", 0.86);
       await new Promise((resolve) => setTimeout(resolve, 0));
       const claimed = new Set();
       const claimHeld = (wanted) => {
+        if (uploadNameExcluded(wanted)) return null;
         for (const record of ready) {
           if (claimed.has(record.key) || !record.bytes) continue;
           if (fileBaseName(record.name) !== fileBaseName(wanted.name)) continue;
-          if (wanted.size && record.size && record.size !== wanted.size) continue;
           claimed.add(record.key);
           return record;
         }
@@ -7399,7 +7501,7 @@ async function exporterRead7z(bytes) {
         return "files/" + candidate;
       };
       const describeUpload = (wanted) => {
-        if (uploadExcludedWantKeys.has(wantKey(wanted))) {
+        if (uploadNameExcluded(wanted)) {
           return {
             name: wanted.name,
             mediaType: wanted.mediaType || "",
@@ -8366,6 +8468,31 @@ async function exporterRead7z(bytes) {
      * This function now filters messages based on _selectedMessageIds and visibility.
      * @param {string} format - The desired output format ('markdown' or 'json').
      */
+    async reviewFiles() {
+      UIManager.beginExportStatus("Loading the thread");
+      try {
+        let chat = this.chatForPriorMatch();
+        if (!chat) {
+          if (CURRENT_PLATFORM === GROK) chat = await this.ensureGrokFullChat({ force: false });
+          else if (CURRENT_PLATFORM === CLAUDE) chat = await this.ensureClaudeChat({ force: false });
+          else if (CURRENT_PLATFORM === CHATGPT) chat = await this.ensureChatGPTChat({ force: false });
+        }
+        if (!chat || !chat.messages) {
+          UIManager.finishExportStatus("No chat loaded", false);
+          return;
+        }
+        const wants = chatUploadWants(chat);
+        if (!wants.length) {
+          UIManager.finishExportStatus("No files in this chat", true);
+          return;
+        }
+        UIManager.finishExportStatus("Choose the files", true);
+        await promptForMissingUploads(wants);
+      } catch (error) {
+        UIManager.finishExportStatus("Could not open the files", false);
+      }
+    },
+
     async initiateExport(format) {
       let settled = false;
       const settle = (message, ok) => {
@@ -9395,6 +9522,17 @@ async function exporterRead7z(bytes) {
       });
       jsonButton.onclick = () => ChatExporter.initiateExport("json");
       container.appendChild(jsonButton);
+
+      const filesButton = document.createElement("button");
+      filesButton.id = "export-files-btn";
+      filesButton.textContent = "Files";
+      filesButton.title = "Choose which copy of a file is exported, leave one out, or replace it.";
+      Utils.applyStyles(filesButton, {
+        ...BUTTON_BASE_PROPS,
+        ...BUTTON_SPACING_PROPS,
+      });
+      filesButton.addEventListener("click", () => ChatExporter.reviewFiles());
+      container.appendChild(filesButton);
 
       // --- 5. Settings Button ---
       const settingsButton = document.createElement("button");
